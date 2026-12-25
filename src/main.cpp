@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <stdexcept>
 #include <iomanip>
+#include <sstream>
 using Bytes=std::vector<uint8_t>;
 Bytes load(const std::filesystem::path& p){std::ifstream f(p,std::ios::binary);if(!f)throw std::runtime_error("Missing "+p.string());return Bytes(std::istreambuf_iterator<char>(f),{});}
 uint32_t crc(const Bytes& b){uint32_t c=~0u;for(auto v:b){c^=v;for(int i=0;i<8;i++)c=(c>>1)^((c&1)?0xedb88320u:0);}return ~c;}
@@ -13,23 +14,31 @@ uint32_t word(const Bytes& b,size_t i){return uint32_t(b.at(i))|(uint32_t(b.at(i
 
 // Diagnostic interpreter, not a native recompiler. Stop on unknown hardware.
 void boot(const Bytes& rom){
- std::cout<<"System12Recomp V0.6 diagnostic; memory configuration shadows only\n";
+ std::cout<<"System12Recomp V0.7 diagnostic; peripheral configuration shadows only\n";
  uint32_t regs[32]={},pc=0xbfc00000,next=pc+4;
- Bytes ram(4*1024*1024),scratch(1024),memctl(36),ramcfg(4); uint32_t cop0[32]={};cop0[12]=0x00400000;
+ Bytes ram(4*1024*1024),scratch(1024),memctl(36),ramcfg(4),spu(512),dma(128),timers(48); uint32_t irqMask=0,irqStatus=0; uint32_t cop0[32]={};cop0[12]=0x00400000;
  uint32_t hi=0,lo=0,cacheControl=0; Bytes isolatedCache(4096);
+ unsigned step=0;uint32_t tracePC[16]={},traceOP[16]={};unsigned traced=0;
+ struct Report{unsigned& step;uint32_t& pc;uint32_t* pcs;uint32_t* ops;unsigned& count;~Report(){std::cout<<"STOP context step="<<std::dec<<step<<" nextPC="<<std::hex<<pc<<"\n";unsigned start=count>16?count-16:0;for(unsigned i=start;i<count;i++)std::cout<<"TAIL "<<std::dec<<i<<" PC "<<std::hex<<pcs[i%16]<<" OP "<<ops[i%16]<<"\n";}} report{step,pc,tracePC,traceOP,traced};
  unsigned pending=0;uint32_t pendingValue=0;
  auto read=[&](uint32_t a,unsigned n)->uint32_t{if(a==0xfffe0130&&n==4)return cacheControl;
- a&=0x1fffffff;const Bytes* b=nullptr;size_t off=0;
+ a&=0x1fffffff;
+ if((n==2||n==4)&&(a==0x1f801070||a==0x1f801074))return a==0x1f801070?irqStatus:irqMask;
+ const Bytes* b=nullptr;size_t off=0;
  if(a<ram.size()){b=&ram;off=a;}
  else if(a>=0x1f800000&&a<0x1f800400){b=&scratch;off=a-0x1f800000;}
  else if(a>=0x1f801000&&a<0x1f801024){b=&memctl;off=a-0x1f801000;}
  else if(a>=0x1f801060&&a<0x1f801064){b=&ramcfg;off=a-0x1f801060;}
+ else if(a>=0x1f801c00&&a<0x1f801e00){b=&spu;off=a-0x1f801c00;}
+ else if(a>=0x1f801080&&a<0x1f801100){b=&dma;off=a-0x1f801080;}
+ else if(a>=0x1f801100&&a<0x1f801130){b=&timers;off=a-0x1f801100;}
  else if(a>=0x1fc00000){b=&rom;off=a-0x1fc00000;}
- if(!b||off+n>b->size()||(a&(n-1)))throw std::runtime_error("unmapped or unaligned read "+std::to_string(a));
+ if(!b||off+n>b->size()||(a&(n-1))){std::ostringstream msg;msg<<"unmapped or unaligned read 0x"<<std::hex<<a<<" width "<<std::dec<<n;throw std::runtime_error(msg.str());}
  uint32_t v=0;for(unsigned i=0;i<n;i++)v|=uint32_t((*b)[off+i])<<(8*i);return v;};
- for(unsigned step=0;step<100000;step++){
+ for(step=0;step<5000000;step++){
  uint32_t p=pc,phys=p&0x1fffffff;
  uint32_t w=read(p,4),op=w>>26,s=(w>>21)&31,t=(w>>16)&31,d=(w>>11)&31,imm=w&65535,si=imm|(imm&0x8000?0xffff0000u:0);
+ tracePC[traced%16]=p;traceOP[traced%16]=w;++traced;
  pc=next;next=pc+4;
  if(step<256)std::cout<<"STEP "<<std::dec<<step<<" PC "<<std::hex<<p<<" OP "<<w<<"\n";
  uint32_t rs=regs[s],rt=regs[t];uint32_t mergeRt=(pending&&pending==t)?pendingValue:rt;if(pending)regs[pending]=pendingValue;pending=0;
@@ -95,7 +104,13 @@ void boot(const Bytes& rom){
  else if(a>=0x1f800000&&a<0x1f800400){b=&scratch;off=a-0x1f800000;}
  else if(a>=0x1f801000&&a<0x1f801024){b=&memctl;off=a-0x1f801000;}
  else if(a>=0x1f801060&&a<0x1f801064){b=&ramcfg;off=a-0x1f801060;}
- if(b&&off+n<=b->size()&&!(a&(n-1))){for(unsigned i=0;i<n;i++)(*b)[off+i]=uint8_t(rt>>(8*i));if(b==&memctl||b==&ramcfg)std::cout<<"CONFIG shadow "<<std::hex<<a<<" = "<<rt<<" PC "<<p<<"\n";break;}std::cout<<"WRITE "<<std::hex<<a<<" = "<<rt<<" PC "<<p<<"\n";if(n!=4||a!=0x1f801814){std::cout<<"STOP unmapped write\n";return;}std::cout<<"Observed initialization write (no device side effects)\n";break;}
+ else if(a>=0x1f801c00&&a<0x1f801e00){b=&spu;off=a-0x1f801c00;}
+ else if(a>=0x1f801080&&a<0x1f801100){b=&dma;off=a-0x1f801080;}
+ else if(a>=0x1f801100&&a<0x1f801130){b=&timers;off=a-0x1f801100;}
+ if((n==2||n==4)&&(a==0x1f801070||a==0x1f801074)){if(a==0x1f801070)irqStatus&=rt;else irqMask=rt&0x7ff;std::cout<<"IRQ config "<<std::hex<<a<<" = "<<rt<<" PC "<<p<<"\n";break;}
+ if(b==&dma&&n==4&&(off%16)==8&&off<112&&(rt&0x01000000u)){std::cout<<"STOP DMA start not implemented channel "<<std::dec<<off/16<<" control "<<std::hex<<rt<<" PC "<<p<<"\n";return;}
+ if(b==&spu&&off==0x1a8){std::cout<<"STOP SPU transfer not implemented PC "<<p<<"\n";return;}
+ if(b&&off+n<=b->size()&&!(a&(n-1))){for(unsigned i=0;i<n;i++)(*b)[off+i]=uint8_t(rt>>(8*i));if(b==&memctl||b==&ramcfg||b==&spu||b==&dma||b==&timers)std::cout<<"CONFIG shadow "<<std::hex<<a<<" = "<<rt<<" PC "<<p<<"\n";break;}std::cout<<"WRITE "<<std::hex<<a<<" = "<<rt<<" PC "<<p<<"\n";if(n!=4||a!=0x1f801814){std::cout<<"STOP unmapped write\n";return;}std::cout<<"Observed initialization write (no device side effects)\n";break;}
  default:std::cout<<"STOP unsupported opcode "<<std::hex<<op<<" at "<<p<<"\n";return;
  }regs[0]=0;
  }std::cout<<"STOP budget PC "<<std::hex<<pc<<"\n";
