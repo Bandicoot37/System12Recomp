@@ -67,7 +67,7 @@ struct GPU {
  packet.clear();needed=0;
  }
  void dump() const {
- std::ofstream f("vram-v12.bmp",std::ios::binary);if(!f)return;
+ std::ofstream f("vram-v13.bmp",std::ios::binary);if(!f)return;
  auto put=[&](uint32_t v,unsigned n){for(unsigned i=0;i<n;i++)f.put(char(v>>(8*i)));};
  f.write("BM",2);put(54+1024*512*3,4);put(0,4);put(54,4);put(40,4);put(1024,4);put(512,4);put(1,2);put(24,2);put(0,4);put(1024*512*3,4);for(int i=0;i<4;i++)put(0,4);
  for(int j=511;j>=0;j--)for(unsigned i=0;i<1024;i++){uint16_t p=vram[j*1024+i];for(int s=10;s>=0;s-=5){unsigned a=(p>>s)&31;f.put(char((a<<3)|(a>>2)));}}
@@ -78,13 +78,13 @@ struct GPU {
 
 // Diagnostic interpreter, not a native recompiler. Stop on unknown hardware.
 void boot(const Bytes& rom){
- std::cout<<"System12Recomp V0.12 diagnostic; 4 MiB RAM; experimental unmapped probe reads; peripheral configuration shadows only\n";
+ std::cout<<"System12Recomp V0.13 diagnostic; 4 MiB RAM; experimental unmapped probe reads; peripheral configuration shadows only\n";
  GPU gpu;
  uint32_t regs[32]={},pc=0xbfc00000,next=pc+4;
  Bytes ram(4*1024*1024),scratch(1024),memctl(36),ramcfg(4),spu(512),dma(128),timers(48),exp2(20); uint32_t irqMask=0,irqStatus=0; uint32_t cop0[32]={};cop0[12]=0x00400000;
  uint32_t hi=0,lo=0,cacheControl=0; Bytes isolatedCache(4096);
  unsigned step=0;uint32_t tracePC[16]={},traceOP[16]={};unsigned traced=0;
- struct Report{unsigned& step;uint32_t& pc;uint32_t* pcs;uint32_t* ops;unsigned& count;uint32_t* regs;~Report(){std::cout<<"STOP context step="<<std::dec<<step<<" nextPC="<<std::hex<<pc<<"\n";for(unsigned i=0;i<32;i++)std::cout<<"REG r"<<std::dec<<i<<"="<<std::hex<<regs[i]<<"\n";unsigned start=count>16?count-16:0;for(unsigned i=start;i<count;i++)std::cout<<"TAIL "<<std::dec<<i<<" PC "<<std::hex<<pcs[i%16]<<" OP "<<ops[i%16]<<"\n";}} report{step,pc,tracePC,traceOP,traced,regs};
+ struct Report{unsigned& step;uint32_t& pc;uint32_t* pcs;uint32_t* ops;unsigned& count;uint32_t* regs;Bytes& ram;~Report(){std::cout<<"STOP context step="<<std::dec<<step<<" nextPC="<<std::hex<<pc<<"\n";for(unsigned i=0;i<32;i++)std::cout<<"REG r"<<std::dec<<i<<"="<<std::hex<<regs[i]<<"\n";std::ofstream dump("ram-v13.bin",std::ios::binary);dump.write(reinterpret_cast<const char*>(ram.data()),ram.size());for(unsigned a=0x7000;a<0x70c0;a+=4){uint32_t w=0;for(unsigned j=0;j<4;j++)w|=uint32_t(ram[a+j])<<(8*j);std::cout<<"ROUTINE "<<std::hex<<a<<" OP "<<w<<"\n";}unsigned start=count>16?count-16:0;for(unsigned i=start;i<count;i++)std::cout<<"TAIL "<<std::dec<<i<<" PC "<<std::hex<<pcs[i%16]<<" OP "<<ops[i%16]<<"\n";}} report{step,pc,tracePC,traceOP,traced,regs,ram};
  unsigned pending=0;uint32_t pendingValue=0;
  auto read=[&](uint32_t a,unsigned n)->uint32_t{if(a==0xfffe0130&&n==4)return cacheControl;
  a&=0x1fffffff;
@@ -109,7 +109,7 @@ void boot(const Bytes& rom){
  tracePC[traced%16]=p;traceOP[traced%16]=w;++traced;
  pc=next;next=pc+4;
  if(step<256)std::cout<<"STEP "<<std::dec<<step<<" PC "<<std::hex<<p<<" OP "<<w<<"\n";
- uint32_t rs=regs[s],rt=regs[t];uint32_t mergeRt=(pending&&pending==t)?pendingValue:rt;if(pending)regs[pending]=pendingValue;pending=0;
+ uint32_t rs=regs[s],rt=regs[t];if((p&0x1fffffff)>=0x7000&&(p&0x1fffffff)<0x70c0&&step>=169346)std::cout<<"COMPARE step="<<std::dec<<step<<" PC="<<std::hex<<p<<" OP="<<w<<" a0="<<regs[4]<<" a1="<<regs[5]<<" a2="<<regs[6]<<" v0="<<regs[2]<<" v1="<<regs[3]<<"\n";uint32_t mergeRt=(pending&&pending==t)?pendingValue:rt;if(pending)regs[pending]=pendingValue;pending=0;
  switch(op){
  case 0: switch(w&63){
  case 0:regs[d]=rt<<((w>>6)&31);break;
