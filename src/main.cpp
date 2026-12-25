@@ -9,6 +9,8 @@
 #include <iomanip>
 #include <sstream>
 using Bytes=std::vector<uint8_t>;
+static uint32_t enterException(uint32_t* c,uint32_t p,bool delay,unsigned code){c[14]=delay?p-4:p;c[13]=(c[13]&~0x8000007cu)|(delay?0x80000000u:0)|(code<<2);c[12]=(c[12]&~63u)|((c[12]<<2)&63u);return (c[12]&0x00400000u)?0xbfc00180u:0x80000080u;}
+static bool exceptionTest(){uint32_t c[32]={};c[12]=0x00400003;c[13]=0x400;if(enterException(c,0x1004,true,8)!=0xbfc00180u||c[14]!=0x1000||c[13]!=0x80000420u||c[12]!=0x0040000cu)return false;c[12]=3;return enterException(c,0x2000,false,8)==0x80000080u&&c[14]==0x2000&&c[13]==0x420&&c[12]==12;}
 static uint32_t sharedRead(const Bytes& b,unsigned o,unsigned n){if((n!=1&&n!=2&&n!=4)||(o&(n-1))||o+n>0x4000)throw std::runtime_error("invalid shared read");uint32_t v=0;for(unsigned i=0;i<n;i++)v|=uint32_t(b[o+i])<<(8*i);return v;}
 static void sharedWrite(Bytes& b,unsigned o,unsigned n,uint32_t v){if((n!=1&&n!=2&&n!=4)||(o&(n-1))||o+n>0x4000)throw std::runtime_error("invalid shared write");for(unsigned i=0;i<n;i++)b[o+i]=uint8_t(v>>(8*i));}
 static bool sharedTest(){Bytes b(0x10000);sharedWrite(b,0,4,0x12345678);if(sharedRead(b,0,2)!=0x5678||sharedRead(b,2,2)!=0x1234)return false;sharedWrite(b,3,1,0xab);if(sharedRead(b,0,4)!=0xab345678)return false;sharedWrite(b,2,2,0xffff);if(sharedRead(b,2,2)!=0xffff)return false;sharedWrite(b,2,2,0x10000);return sharedRead(b,2,2)==0&&sharedRead(b,0,2)==0x5678;}
@@ -71,7 +73,7 @@ struct GPU {
  packet.clear();needed=0;
  }
  void dump() const {
- std::ofstream f("vram-v23.bmp",std::ios::binary);if(!f)return;
+ std::ofstream f("vram-v24.bmp",std::ios::binary);if(!f)return;
  auto put=[&](uint32_t v,unsigned n){for(unsigned i=0;i<n;i++)f.put(char(v>>(8*i)));};
  f.write("BM",2);put(54+1024*512*3,4);put(0,4);put(54,4);put(40,4);put(1024,4);put(512,4);put(1,2);put(24,2);put(0,4);put(1024*512*3,4);for(int i=0;i<4;i++)put(0,4);
  for(int j=511;j>=0;j--)for(unsigned i=0;i<1024;i++){uint16_t p=vram[j*1024+i];for(int s=10;s>=0;s-=5){unsigned a=(p>>s)&31;f.put(char((a<<3)|(a>>2)));}}
@@ -82,13 +84,13 @@ struct GPU {
 
 // Diagnostic interpreter, not a native recompiler. Stop on unknown hardware.
 void boot(const Bytes& rom,bool probe){
- std::cout<<"System12Recomp V0.23 diagnostic; ROM writes ignored; 4 MiB RAM; experimental unmapped probe reads; peripheral configuration shadows only\n";
+ std::cout<<"System12Recomp V0.24 diagnostic; ROM writes ignored; 4 MiB RAM; experimental unmapped probe reads; peripheral configuration shadows only\n";
  GPU gpu;
- uint32_t regs[32]={},pc=0xbfc00000,next=pc+4;
+ uint32_t regs[32]={},pc=0xbfc00000,next=pc+4;bool delaySlot=false;uint64_t exceptions=0;
  Bytes ram(4*1024*1024),scratch(1024),memctl(36),ramcfg(4),spu(512),dma(128),timers(48),exp2(20),shared(0x10000),eeprom(0x1000,0xff); uint32_t bankSelect=0,dmaOffset=0; uint32_t irqMask=0,irqStatus=0; uint32_t cop0[32]={};cop0[12]=0x00400000;
  uint32_t hi=0,lo=0,cacheControl=0; Bytes isolatedCache(4096);
  uint64_t step=0;uint32_t tracePC[16]={},traceOP[16]={};uint64_t traced=0;uint64_t nopWrites=0,loopVisits=0;
- struct Report{uint64_t& step;uint32_t& pc;uint32_t* pcs;uint32_t* ops;uint64_t& count;uint32_t* regs;Bytes& ram;Bytes& shared;const Bytes& rom;uint64_t& nopWrites;uint64_t& loopVisits;~Report(){std::cout<<"SYSTEM12 nop writes total="<<std::dec<<nopWrites<<" startup loop visits="<<loopVisits<<"\n";std::cout<<"STOP context step="<<std::dec<<step<<" nextPC="<<std::hex<<pc<<"\n";for(unsigned i=0;i<32;i++)std::cout<<"REG r"<<std::dec<<i<<"="<<std::hex<<regs[i]<<"\n";std::ofstream sh("shared-v23.bin",std::ios::binary);sh.write(reinterpret_cast<const char*>(shared.data()),shared.size());for(unsigned a=0x20700;a<0x20d00;a+=4){uint32_t w=0;for(unsigned j=0;j<4;j++)w|=uint32_t(rom[a+j])<<(8*j);std::cout<<"TESTROM "<<std::hex<<(0x1fc00000u+a)<<" OP "<<w<<"\n";}std::ofstream dump("ram-v23.bin",std::ios::binary);dump.write(reinterpret_cast<const char*>(ram.data()),ram.size());for(unsigned a=0x7000;a<0x70c0;a+=4){uint32_t w=0;for(unsigned j=0;j<4;j++)w|=uint32_t(ram[a+j])<<(8*j);std::cout<<"ROUTINE "<<std::hex<<a<<" OP "<<w<<"\n";}if(rom.size()>=0x4380){std::cout<<"REFERENCE bytes ";for(unsigned a=0x433c;a<0x4346;a++)std::cout<<std::hex<<unsigned(rom[a])<<" ";std::cout<<" ASCII ";for(unsigned a=0x433c;a<0x4346;a++)std::cout<<char(rom[a]>=32&&rom[a]<127?rom[a]:46);std::cout<<"\n";for(unsigned a=0x21c0;a<0x22c0;a+=4){uint32_t w=0;for(unsigned j=0;j<4;j++)w|=uint32_t(rom[a+j])<<(8*j);std::cout<<"CALLER "<<std::hex<<(0xbfc00000u+a)<<" OP "<<w<<"\n";}}uint64_t start=count>16?count-16:0;for(uint64_t i=start;i<count;i++)std::cout<<"TAIL "<<std::dec<<i<<" PC "<<std::hex<<pcs[i%16]<<" OP "<<ops[i%16]<<"\n";}} report{step,pc,tracePC,traceOP,traced,regs,ram,shared,rom,nopWrites,loopVisits};
+ struct Report{uint64_t& step;uint32_t& pc;uint32_t* pcs;uint32_t* ops;uint64_t& count;uint32_t* regs;Bytes& ram;Bytes& shared;const Bytes& rom;uint64_t& nopWrites;uint64_t& loopVisits;~Report(){std::cout<<"SYSTEM12 nop writes total="<<std::dec<<nopWrites<<" startup loop visits="<<loopVisits<<"\n";std::cout<<"STOP context step="<<std::dec<<step<<" nextPC="<<std::hex<<pc<<"\n";for(unsigned i=0;i<32;i++)std::cout<<"REG r"<<std::dec<<i<<"="<<std::hex<<regs[i]<<"\n";std::ofstream sh("shared-v24.bin",std::ios::binary);sh.write(reinterpret_cast<const char*>(shared.data()),shared.size());for(unsigned a=0x20700;a<0x20d00;a+=4){uint32_t w=0;for(unsigned j=0;j<4;j++)w|=uint32_t(rom[a+j])<<(8*j);std::cout<<"TESTROM "<<std::hex<<(0x1fc00000u+a)<<" OP "<<w<<"\n";}std::ofstream dump("ram-v24.bin",std::ios::binary);dump.write(reinterpret_cast<const char*>(ram.data()),ram.size());for(unsigned a=0x7000;a<0x70c0;a+=4){uint32_t w=0;for(unsigned j=0;j<4;j++)w|=uint32_t(ram[a+j])<<(8*j);std::cout<<"ROUTINE "<<std::hex<<a<<" OP "<<w<<"\n";}if(rom.size()>=0x4380){std::cout<<"REFERENCE bytes ";for(unsigned a=0x433c;a<0x4346;a++)std::cout<<std::hex<<unsigned(rom[a])<<" ";std::cout<<" ASCII ";for(unsigned a=0x433c;a<0x4346;a++)std::cout<<char(rom[a]>=32&&rom[a]<127?rom[a]:46);std::cout<<"\n";for(unsigned a=0x21c0;a<0x22c0;a+=4){uint32_t w=0;for(unsigned j=0;j<4;j++)w|=uint32_t(rom[a+j])<<(8*j);std::cout<<"CALLER "<<std::hex<<(0xbfc00000u+a)<<" OP "<<w<<"\n";}}uint64_t start=count>16?count-16:0;for(uint64_t i=start;i<count;i++)std::cout<<"TAIL "<<std::dec<<i<<" PC "<<std::hex<<pcs[i%16]<<" OP "<<ops[i%16]<<"\n";}} report{step,pc,tracePC,traceOP,traced,regs,ram,shared,rom,nopWrites,loopVisits};
  unsigned pending=0;uint32_t pendingValue=0;
  auto read=[&](uint32_t a,unsigned n)->uint32_t{if(a==0xfffe0130&&n==4)return cacheControl;
  a&=0x1fffffff;
@@ -124,7 +126,7 @@ void boot(const Bytes& rom,bool probe){
  if((p&0x1fffffff)==0x1fc20acc){++sharedLoopVisits;if(sharedLoopVisits==1||sharedLoopVisits%10000000==0){std::cout<<"SHARED loop visits="<<std::dec<<sharedLoopVisits;for(unsigned i=2;i<32;i++)std::cout<<" r"<<std::dec<<i<<"="<<std::hex<<regs[i];std::cout<<"\n";}}
  if(step&&step%25000000==0){double elapsed=std::chrono::duration<double>(std::chrono::steady_clock::now()-started).count();std::cout<<"PROGRESS step="<<std::dec<<step<<" MIPS="<<(elapsed>0?step/elapsed/1000000.0:0)<<" PC="<<std::hex<<p;for(unsigned i=16;i<24;i++)std::cout<<" s"<<std::dec<<(i-16)<<"="<<std::hex<<regs[i];std::cout<<"\n";}
  tracePC[traced%16]=p;traceOP[traced%16]=w;++traced;
- pc=next;next=pc+4;
+ bool inDelay=delaySlot;delaySlot=(op>=2&&op<=7)||(op==1&&(t==0||t==1||t==16||t==17))||(op==0&&((w&63)==8||(w&63)==9));pc=next;next=pc+4;
  if(step<256)std::cout<<"STEP "<<std::dec<<step<<" PC "<<std::hex<<p<<" OP "<<w<<"\n";
  uint32_t rs=regs[s],rt=regs[t];if((p&0x1fffffff)>=0x7000&&(p&0x1fffffff)<0x70c0&&step>=169346)std::cout<<"COMPARE step="<<std::dec<<step<<" PC="<<std::hex<<p<<" OP="<<w<<" a0="<<regs[4]<<" a1="<<regs[5]<<" a2="<<regs[6]<<" v0="<<regs[2]<<" v1="<<regs[3]<<"\n";uint32_t mergeRt=(pending&&pending==t)?pendingValue:rt;if(pending)regs[pending]=pendingValue;pending=0;
  switch(op){
@@ -137,6 +139,7 @@ void boot(const Bytes& rom,bool probe){
  case 7:regs[d]=uint32_t(int32_t(rt)>>(rs&31));break;
  case 8:next=rs;break;
  case 9:regs[d]=p+8;next=rs;break;
+ case 0x0c:case 0x0d:{unsigned code=(w&63)==12?8:9;pc=enterException(cop0,p,inDelay,code);next=pc+4;delaySlot=false;++exceptions;if(exceptions<=64||exceptions%100000==0)std::cout<<"EXCEPTION code="<<std::dec<<code<<" count="<<exceptions<<" PC="<<std::hex<<p<<" EPC="<<cop0[14]<<" Cause="<<cop0[13]<<" Status="<<cop0[12]<<" vector="<<pc<<" a0="<<regs[4]<<"\n";break;}
  case 0x10:regs[d]=hi;break;
  case 0x11:hi=rs;break;
  case 0x12:regs[d]=lo;break;
@@ -212,7 +215,7 @@ void boot(const Bytes& rom,bool probe){
 }
 
 int main(int argc,char**argv){try{
-if(argc==2 && std::string(argv[1])=="--selftest"){auto b=merge({0x78,0x34},{0x56,0x12});if(!sharedTest()||word(b,0)!=0x12345678||crc({'1','2','3','4','5','6','7','8','9'})!=0xcbf43926)return 1;std::cout<<"PASS\n";return 0;}
+if(argc==2 && std::string(argv[1])=="--selftest"){auto b=merge({0x78,0x34},{0x56,0x12});if(!exceptionTest()||!sharedTest()||word(b,0)!=0x12345678||crc({'1','2','3','4','5','6','7','8','9'})!=0xcbf43926)return 1;std::cout<<"PASS\n";return 0;}
 if(argc!=2&&!(argc==3&&std::string(argv[2])=="--probe-stress-exit")){std::cerr<<"Usage: System12Recomp <extracted ROM directory>\n";return 2;}
 std::filesystem::path p=argv[1];auto a=load(p/"ob2vera.2e"),b=load(p/"ob2vera.2j");
 if(a.size()!=2097152||b.size()!=2097152||crc(a)!=0x77162ae0||crc(b)!=0x628f0830)throw std::runtime_error("Unexpected program ROM revision");
