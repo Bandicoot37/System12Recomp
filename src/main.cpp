@@ -13,11 +13,16 @@ uint32_t word(const Bytes& b,size_t i){return uint32_t(b.at(i))|(uint32_t(b.at(i
 
 // Diagnostic interpreter, not a native recompiler. Stop on unknown hardware.
 void boot(const Bytes& rom){
+ std::cout<<"System12Recomp V0.4 diagnostic; memory configuration shadows only\n";
  uint32_t regs[32]={},pc=0xbfc00000,next=pc+4;
- Bytes ram(4*1024*1024); uint32_t cop0[32]={};cop0[12]=0x00400000;
+ Bytes ram(4*1024*1024),scratch(1024),memctl(36),ramcfg(4); uint32_t cop0[32]={};cop0[12]=0x00400000;
  unsigned pending=0;uint32_t pendingValue=0;
  auto read=[&](uint32_t a,unsigned n)->uint32_t{a&=0x1fffffff;const Bytes* b=nullptr;size_t off=0;
- if(a<ram.size()){b=&ram;off=a;}else if(a>=0x1fc00000){b=&rom;off=a-0x1fc00000;}
+ if(a<ram.size()){b=&ram;off=a;}
+ else if(a>=0x1f800000&&a<0x1f800400){b=&scratch;off=a-0x1f800000;}
+ else if(a>=0x1f801000&&a<0x1f801024){b=&memctl;off=a-0x1f801000;}
+ else if(a>=0x1f801060&&a<0x1f801064){b=&ramcfg;off=a-0x1f801060;}
+ else if(a>=0x1fc00000){b=&rom;off=a-0x1fc00000;}
  if(!b||off+n>b->size()||(a&(n-1)))throw std::runtime_error("unmapped or unaligned read "+std::to_string(a));
  uint32_t v=0;for(unsigned i=0;i<n;i++)v|=uint32_t((*b)[off+i])<<(8*i);return v;};
  for(unsigned step=0;step<100000;step++){
@@ -27,7 +32,25 @@ void boot(const Bytes& rom){
  if(step<256)std::cout<<"STEP "<<std::dec<<step<<" PC "<<std::hex<<p<<" OP "<<w<<"\n";
  uint32_t rs=regs[s],rt=regs[t];if(pending)regs[pending]=pendingValue;pending=0;
  switch(op){
- case 0: if(w==0)break; if((w&63)==0x21)regs[d]=rs+rt;else if((w&63)==0x25)regs[d]=rs|rt;else if((w&63)==8)next=rs;else {std::cout<<"STOP SPECIAL "<<w<<"\n";return;}break;
+ case 0: switch(w&63){
+ case 0:regs[d]=rt<<((w>>6)&31);break;
+ case 2:regs[d]=rt>>((w>>6)&31);break;
+ case 3:regs[d]=uint32_t(int32_t(rt)>>((w>>6)&31));break;
+ case 4:regs[d]=rt<<(rs&31);break;
+ case 6:regs[d]=rt>>(rs&31);break;
+ case 7:regs[d]=uint32_t(int32_t(rt)>>(rs&31));break;
+ case 8:next=rs;break;
+ case 9:regs[d]=p+8;next=rs;break;
+ case 0x21:regs[d]=rs+rt;break;
+ case 0x23:regs[d]=rs-rt;break;
+ case 0x24:regs[d]=rs&rt;break;
+ case 0x25:regs[d]=rs|rt;break;
+ case 0x26:regs[d]=rs^rt;break;
+ case 0x27:regs[d]=~(rs|rt);break;
+ case 0x2a:regs[d]=int32_t(rs)<int32_t(rt);break;
+ case 0x2b:regs[d]=rs<rt;break;
+ default:std::cout<<"STOP SPECIAL "<<w<<" PC "<<p<<"\n";return;}break;
+ case 1:if(t==0||t==1||t==16||t==17){if(t>=16)regs[31]=p+8;if((int32_t(rs)<0)==((t&1)==0))next=p+4+(si<<2);}else{std::cout<<"STOP REGIMM "<<w<<"\n";return;}break;
  case 2:case 3:if(op==3)regs[31]=p+8;next=((p+4)&0xf0000000)|((w&0x3ffffff)<<2);break;
  case 4:case 5:if((rs==rt)==(op==4))next=p+4+(si<<2);break;
  case 9:regs[t]=rs+si;break;
@@ -43,7 +66,12 @@ void boot(const Bytes& rom){
  case 14:regs[t]=rs^imm;break;
  case 6:case 7:if(op==6?int32_t(rs)<=0:int32_t(rs)>0)next=p+4+(si<<2);break;
  case 16:if(s==0){pending=t;pendingValue=cop0[d];}else if(s==4)cop0[d]=rt;else {std::cout<<"STOP COP0 "<<w<<"\n";return;}break;
- case 40:case 41:case 43:{uint32_t a=(rs+si)&0x1fffffff;unsigned n=op==43?4:(op==41?2:1);if(a<ram.size()&&uint64_t(a)+n<=ram.size()&&!(a&(n-1))){for(unsigned i=0;i<n;i++)ram[a+i]=uint8_t(rt>>(8*i));break;}std::cout<<"WRITE "<<std::hex<<a<<" = "<<rt<<" PC "<<p<<"\n";if(n!=4||(a!=0x1f801010&&a!=0x1f801814)){std::cout<<"STOP unmapped write\n";return;}std::cout<<"Observed initialization write (no device side effects)\n";break;}
+ case 40:case 41:case 43:{uint32_t a=(rs+si)&0x1fffffff;unsigned n=op==43?4:(op==41?2:1);Bytes* b=nullptr;size_t off=0;
+ if(a<ram.size()){b=&ram;off=a;}
+ else if(a>=0x1f800000&&a<0x1f800400){b=&scratch;off=a-0x1f800000;}
+ else if(a>=0x1f801000&&a<0x1f801024){b=&memctl;off=a-0x1f801000;}
+ else if(a>=0x1f801060&&a<0x1f801064){b=&ramcfg;off=a-0x1f801060;}
+ if(b&&off+n<=b->size()&&!(a&(n-1))){for(unsigned i=0;i<n;i++)(*b)[off+i]=uint8_t(rt>>(8*i));if(b==&memctl||b==&ramcfg)std::cout<<"CONFIG shadow "<<std::hex<<a<<" = "<<rt<<" PC "<<p<<"\n";break;}std::cout<<"WRITE "<<std::hex<<a<<" = "<<rt<<" PC "<<p<<"\n";if(n!=4||a!=0x1f801814){std::cout<<"STOP unmapped write\n";return;}std::cout<<"Observed initialization write (no device side effects)\n";break;}
  default:std::cout<<"STOP unsupported opcode "<<std::hex<<op<<" at "<<p<<"\n";return;
  }regs[0]=0;
  }std::cout<<"STOP budget\n";
