@@ -67,7 +67,7 @@ struct GPU {
  packet.clear();needed=0;
  }
  void dump() const {
- std::ofstream f("vram-v13.bmp",std::ios::binary);if(!f)return;
+ std::ofstream f("vram-v14.bmp",std::ios::binary);if(!f)return;
  auto put=[&](uint32_t v,unsigned n){for(unsigned i=0;i<n;i++)f.put(char(v>>(8*i)));};
  f.write("BM",2);put(54+1024*512*3,4);put(0,4);put(54,4);put(40,4);put(1024,4);put(512,4);put(1,2);put(24,2);put(0,4);put(1024*512*3,4);for(int i=0;i<4;i++)put(0,4);
  for(int j=511;j>=0;j--)for(unsigned i=0;i<1024;i++){uint16_t p=vram[j*1024+i];for(int s=10;s>=0;s-=5){unsigned a=(p>>s)&31;f.put(char((a<<3)|(a>>2)));}}
@@ -78,13 +78,13 @@ struct GPU {
 
 // Diagnostic interpreter, not a native recompiler. Stop on unknown hardware.
 void boot(const Bytes& rom){
- std::cout<<"System12Recomp V0.13 diagnostic; 4 MiB RAM; experimental unmapped probe reads; peripheral configuration shadows only\n";
+ std::cout<<"System12Recomp V0.14 diagnostic; 4 MiB RAM; experimental unmapped probe reads; peripheral configuration shadows only\n";
  GPU gpu;
  uint32_t regs[32]={},pc=0xbfc00000,next=pc+4;
  Bytes ram(4*1024*1024),scratch(1024),memctl(36),ramcfg(4),spu(512),dma(128),timers(48),exp2(20); uint32_t irqMask=0,irqStatus=0; uint32_t cop0[32]={};cop0[12]=0x00400000;
  uint32_t hi=0,lo=0,cacheControl=0; Bytes isolatedCache(4096);
  unsigned step=0;uint32_t tracePC[16]={},traceOP[16]={};unsigned traced=0;
- struct Report{unsigned& step;uint32_t& pc;uint32_t* pcs;uint32_t* ops;unsigned& count;uint32_t* regs;Bytes& ram;~Report(){std::cout<<"STOP context step="<<std::dec<<step<<" nextPC="<<std::hex<<pc<<"\n";for(unsigned i=0;i<32;i++)std::cout<<"REG r"<<std::dec<<i<<"="<<std::hex<<regs[i]<<"\n";std::ofstream dump("ram-v13.bin",std::ios::binary);dump.write(reinterpret_cast<const char*>(ram.data()),ram.size());for(unsigned a=0x7000;a<0x70c0;a+=4){uint32_t w=0;for(unsigned j=0;j<4;j++)w|=uint32_t(ram[a+j])<<(8*j);std::cout<<"ROUTINE "<<std::hex<<a<<" OP "<<w<<"\n";}unsigned start=count>16?count-16:0;for(unsigned i=start;i<count;i++)std::cout<<"TAIL "<<std::dec<<i<<" PC "<<std::hex<<pcs[i%16]<<" OP "<<ops[i%16]<<"\n";}} report{step,pc,tracePC,traceOP,traced,regs,ram};
+ struct Report{unsigned& step;uint32_t& pc;uint32_t* pcs;uint32_t* ops;unsigned& count;uint32_t* regs;Bytes& ram;const Bytes& rom;~Report(){std::cout<<"STOP context step="<<std::dec<<step<<" nextPC="<<std::hex<<pc<<"\n";for(unsigned i=0;i<32;i++)std::cout<<"REG r"<<std::dec<<i<<"="<<std::hex<<regs[i]<<"\n";std::ofstream dump("ram-v14.bin",std::ios::binary);dump.write(reinterpret_cast<const char*>(ram.data()),ram.size());for(unsigned a=0x7000;a<0x70c0;a+=4){uint32_t w=0;for(unsigned j=0;j<4;j++)w|=uint32_t(ram[a+j])<<(8*j);std::cout<<"ROUTINE "<<std::hex<<a<<" OP "<<w<<"\n";}if(rom.size()>=0x4380){std::cout<<"REFERENCE bytes ";for(unsigned a=0x433c;a<0x4346;a++)std::cout<<std::hex<<unsigned(rom[a])<<" ";std::cout<<" ASCII ";for(unsigned a=0x433c;a<0x4346;a++)std::cout<<char(rom[a]>=32&&rom[a]<127?rom[a]:46);std::cout<<"\n";for(unsigned a=0x21c0;a<0x22c0;a+=4){uint32_t w=0;for(unsigned j=0;j<4;j++)w|=uint32_t(rom[a+j])<<(8*j);std::cout<<"CALLER "<<std::hex<<(0xbfc00000u+a)<<" OP "<<w<<"\n";}}unsigned start=count>16?count-16:0;for(unsigned i=start;i<count;i++)std::cout<<"TAIL "<<std::dec<<i<<" PC "<<std::hex<<pcs[i%16]<<" OP "<<ops[i%16]<<"\n";}} report{step,pc,tracePC,traceOP,traced,regs,ram,rom};
  unsigned pending=0;uint32_t pendingValue=0;
  auto read=[&](uint32_t a,unsigned n)->uint32_t{if(a==0xfffe0130&&n==4)return cacheControl;
  a&=0x1fffffff;
@@ -101,7 +101,7 @@ void boot(const Bytes& rom){
  else if(a>=0x1f802020&&a<0x1f802034){b=&exp2;off=a-0x1f802020;}
  else if(a>=0x1fc00000){b=&rom;off=a-0x1fc00000;}
  if(a>=0x1fa00000&&a<0x1fc00000)throw std::runtime_error("Banked data ROM access: data ROM loader not implemented");
- if(!b&&a>=0x00400000u&&a<0x00800000u&&n==1){std::cout<<"RAM probe unmapped byte "<<std::hex<<a<<" PC "<<pc<<" -> ff (experimental)\n";return 0xff;}if(!b||off+n>b->size()||(a&(n-1))){std::ostringstream msg;msg<<"unmapped or unaligned read 0x"<<std::hex<<a<<" width "<<std::dec<<n;throw std::runtime_error(msg.str());}
+ if(!b&&a>=0x00400000u&&a<0x01000000u&&n==1){std::cout<<"RAM probe unmapped byte "<<std::hex<<a<<" PC "<<pc<<" -> ff (experimental)\n";return 0xff;}if(!b||off+n>b->size()||(a&(n-1))){std::ostringstream msg;msg<<"unmapped or unaligned read 0x"<<std::hex<<a<<" width "<<std::dec<<n;throw std::runtime_error(msg.str());}
  uint32_t v=0;for(unsigned i=0;i<n;i++)v|=uint32_t((*b)[off+i])<<(8*i);return v;};
  for(step=0;step<5000000;step++){
  uint32_t p=pc,phys=p&0x1fffffff;
