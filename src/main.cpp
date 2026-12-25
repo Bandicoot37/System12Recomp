@@ -13,12 +13,13 @@ uint32_t word(const Bytes& b,size_t i){return uint32_t(b.at(i))|(uint32_t(b.at(i
 
 // Diagnostic interpreter, not a native recompiler. Stop on unknown hardware.
 void boot(const Bytes& rom){
- std::cout<<"System12Recomp V0.5 diagnostic; memory configuration shadows only\n";
+ std::cout<<"System12Recomp V0.6 diagnostic; memory configuration shadows only\n";
  uint32_t regs[32]={},pc=0xbfc00000,next=pc+4;
  Bytes ram(4*1024*1024),scratch(1024),memctl(36),ramcfg(4); uint32_t cop0[32]={};cop0[12]=0x00400000;
- uint32_t hi=0,lo=0;
+ uint32_t hi=0,lo=0,cacheControl=0; Bytes isolatedCache(4096);
  unsigned pending=0;uint32_t pendingValue=0;
- auto read=[&](uint32_t a,unsigned n)->uint32_t{a&=0x1fffffff;const Bytes* b=nullptr;size_t off=0;
+ auto read=[&](uint32_t a,unsigned n)->uint32_t{if(a==0xfffe0130&&n==4)return cacheControl;
+ a&=0x1fffffff;const Bytes* b=nullptr;size_t off=0;
  if(a<ram.size()){b=&ram;off=a;}
  else if(a>=0x1f800000&&a<0x1f800400){b=&scratch;off=a-0x1f800000;}
  else if(a>=0x1f801000&&a<0x1f801024){b=&memctl;off=a-0x1f801000;}
@@ -31,7 +32,7 @@ void boot(const Bytes& rom){
  uint32_t w=read(p,4),op=w>>26,s=(w>>21)&31,t=(w>>16)&31,d=(w>>11)&31,imm=w&65535,si=imm|(imm&0x8000?0xffff0000u:0);
  pc=next;next=pc+4;
  if(step<256)std::cout<<"STEP "<<std::dec<<step<<" PC "<<std::hex<<p<<" OP "<<w<<"\n";
- uint32_t rs=regs[s],rt=regs[t];if(pending)regs[pending]=pendingValue;pending=0;
+ uint32_t rs=regs[s],rt=regs[t];uint32_t mergeRt=(pending&&pending==t)?pendingValue:rt;if(pending)regs[pending]=pendingValue;pending=0;
  switch(op){
  case 0: switch(w&63){
  case 0:regs[d]=rt<<((w>>6)&31);break;
@@ -68,8 +69,14 @@ void boot(const Bytes& rom){
  case 12:regs[t]=rs&imm;break;
  case 13:regs[t]=rs|imm;break;
  case 15:regs[t]=imm<<16;break;
+ case 34:case 38:{uint32_t a=rs+si,k=a&3,v=read(a&~3u,4);
+ if(op==34){unsigned sh=(3-k)*8;pendingValue=(mergeRt&(0x00ffffffu>>(k*8)))|(v<<sh);}
+ else{unsigned sh=k*8;pendingValue=(mergeRt&(uint32_t(0xffffff00u)<<( (3-k)*8)))|(v>>sh);}
+ pending=t;break;}
  case 32:case 33:case 35:case 36:case 37:{
- unsigned n=op==35?4:(op==33||op==37?2:1);uint32_t v=read(rs+si,n);
+ unsigned n=op==35?4:(op==33||op==37?2:1);uint32_t a=rs+si,v=0;
+ if((cop0[12]&0x10000u)&&a<0xa0000000u&&(a&0x1fffffff)<ram.size()){if(a&(n-1))throw std::runtime_error("unaligned isolated load");for(unsigned i=0;i<n;i++)v|=uint32_t(isolatedCache[(a+i)&4095])<<(8*i);}
+ else v=read(a,n);
  if(op==32&&(v&128))v|=0xffffff00u;if(op==33&&(v&32768))v|=0xffff0000u;
  pending=t;pendingValue=v;break;}
  case 10:regs[t]=int32_t(rs)<int32_t(si);break;
@@ -77,7 +84,13 @@ void boot(const Bytes& rom){
  case 14:regs[t]=rs^imm;break;
  case 6:case 7:if(op==6?int32_t(rs)<=0:int32_t(rs)>0)next=p+4+(si<<2);break;
  case 16:if(s==0){pending=t;pendingValue=cop0[d];}else if(s==4)cop0[d]=rt;else if(w==0x42000010u)cop0[12]=(cop0[12]&~15u)|((cop0[12]>>2)&15u);else {std::cout<<"STOP COP0 "<<w<<"\n";return;}break;
- case 40:case 41:case 43:{uint32_t a=(rs+si)&0x1fffffff;unsigned n=op==43?4:(op==41?2:1);Bytes* b=nullptr;size_t off=0;
+ case 42:case 46:{uint32_t va=rs+si,a=va&0x1ffffffcu,k=va&3;
+ if(a+4>ram.size()||(cop0[12]&0x10000u)){std::cout<<"STOP partial store outside normal RAM PC "<<p<<"\n";return;}
+ if(op==42){for(unsigned i=0;i<=k;i++)ram[a+i]=uint8_t(rt>>(8*(3-k+i)));}
+ else{for(unsigned i=k;i<4;i++)ram[a+i]=uint8_t(rt>>(8*(i-k)));}break;}
+ case 40:case 41:case 43:{uint32_t va=rs+si,a=va&0x1fffffff;unsigned n=op==43?4:(op==41?2:1);
+ if(va==0xfffe0130&&n==4){cacheControl=rt;std::cout<<"CACHE control "<<std::hex<<rt<<" PC "<<p<<"\n";break;}
+ if((cop0[12]&0x10000u)&&va<0xa0000000u&&a<ram.size()){if(a&(n-1))throw std::runtime_error("unaligned isolated store");for(unsigned i=0;i<n;i++)isolatedCache[(a+i)&4095]=uint8_t(rt>>(8*i));break;}Bytes* b=nullptr;size_t off=0;
  if(a<ram.size()){b=&ram;off=a;}
  else if(a>=0x1f800000&&a<0x1f800400){b=&scratch;off=a-0x1f800000;}
  else if(a>=0x1f801000&&a<0x1f801024){b=&memctl;off=a-0x1f801000;}
