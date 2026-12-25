@@ -12,9 +12,56 @@ uint32_t crc(const Bytes& b){uint32_t c=~0u;for(auto v:b){c^=v;for(int i=0;i<8;i
 Bytes merge(const Bytes&a,const Bytes&b){if(a.size()!=b.size())throw std::runtime_error("Unequal ROM sizes");Bytes out(a.size()*2);for(size_t i=0;i<a.size();i++){out[2*i]=a[i];out[2*i+1]=b[i];}return out;}
 uint32_t word(const Bytes& b,size_t i){return uint32_t(b.at(i))|(uint32_t(b.at(i+1))<<8)|(uint32_t(b.at(i+2))<<16)|(uint32_t(b.at(i+3))<<24);}
 
+
+struct GPU {
+ std::vector<uint16_t> vram=std::vector<uint16_t>(1024*512);
+ uint32_t status=0x14802000, mode=0, origin=0, horizontal=0, vertical=0, readback=0;
+ std::vector<uint32_t> packet; unsigned needed=0,x=0,y=0,w=0,h=0,pos=0,total=0; bool dirty=false;
+ uint32_t stat() const {return status|0x14000000u;}
+ void pixel(unsigned xx,unsigned yy,uint16_t v){vram[(yy&511)*1024+(xx&1023)]=v;dirty=true;}
+ void gp1(uint32_t v){
+ unsigned op=v>>24;std::cout<<"GP1 "<<std::hex<<v<<"\n";
+ switch(op){
+ case 0:status=0x14802000;mode=origin=horizontal=vertical=0;packet.clear();needed=total=pos=0;break;
+ case 1:packet.clear();needed=total=pos=0;break;
+ case 2:status&=~(1u<<24);break;
+ case 3:status=(status&~(1u<<23))|((v&1)<<23);break;
+ case 4:status=(status&~(3u<<29))|((v&3)<<29);break;
+ case 5:origin=v&0x7ffff;break;
+ case 6:horizontal=v&0xffffff;break;
+ case 7:vertical=v&0xfffff;break;
+ case 8:mode=v&255;status=(status&~0x007f0000u)|((v&0x3f)<<17)|((v&0x40)<<10);break;
+ case 9:break; // board-specific initial configuration, no modeled effect
+ default:throw std::runtime_error("unsupported GP1 command "+std::to_string(op));
+ }}
+ void gp0(uint32_t v){
+ if(total){for(unsigned i=0;i<2&&pos<total;i++,pos++)pixel(x+pos%w,y+pos/w,uint16_t(v>>(16*i)));if(pos==total){total=0;std::cout<<"GPU upload complete\n";}return;}
+ if(packet.empty()){
+ unsigned op=v>>24;std::cout<<"GP0 "<<std::hex<<v<<"\n";
+ if(op==0||op==1)return;
+ if(op>=0xe1&&op<=0xe6){if(op==0xe1)status=(status&~0x7ffu)|(v&0x7ff);if(op==0xe6)status=(status&~0x1800u)|((v&3)<<11);return;}
+ if(op==2||op==0xa0)needed=3;else throw std::runtime_error("unsupported GP0 command "+std::to_string(op));
+ }
+ packet.push_back(v);if(packet.size()!=needed)return;
+ unsigned op=packet[0]>>24;x=packet[1]&1023;y=(packet[1]>>16)&511;
+ if(op==2){x&=~15u;w=((packet[2]&1023)+15)&~15u;h=(packet[2]>>16)&511;uint32_t rgb=packet[0];uint16_t color=uint16_t(((rgb>>3)&31)|((rgb>>6)&0x3e0)|((rgb>>9)&0x7c00));for(unsigned j=0;j<h;j++)for(unsigned i=0;i<w;i++)pixel(x+i,y+j,color);}
+ else{w=((packet[2]-1)&1023)+1;h=(((packet[2]>>16)-1)&511)+1;pos=0;total=w*h;}
+ packet.clear();needed=0;
+ }
+ void dump() const {
+ std::ofstream f("vram-v09.bmp",std::ios::binary);if(!f)return;
+ auto put=[&](uint32_t v,unsigned n){for(unsigned i=0;i<n;i++)f.put(char(v>>(8*i)));};
+ f.write("BM",2);put(54+1024*512*3,4);put(0,4);put(54,4);put(40,4);put(1024,4);put(512,4);put(1,2);put(24,2);put(0,4);put(1024*512*3,4);for(int i=0;i<4;i++)put(0,4);
+ for(int j=511;j>=0;j--)for(unsigned i=0;i<1024;i++){uint16_t p=vram[j*1024+i];for(int s=10;s>=0;s-=5){unsigned a=(p>>s)&31;f.put(char((a<<3)|(a>>2)));}}
+ std::cout<<"VRAM export dirty="<<dirty<<"\n";
+ }
+ ~GPU(){dump();}
+};
+
 // Diagnostic interpreter, not a native recompiler. Stop on unknown hardware.
 void boot(const Bytes& rom){
- std::cout<<"System12Recomp V0.8 diagnostic; peripheral configuration shadows only\n";
+ std::cout<<"System12Recomp V0.9 diagnostic; peripheral configuration shadows only\n";
+ GPU gpu;
  uint32_t regs[32]={},pc=0xbfc00000,next=pc+4;
  Bytes ram(4*1024*1024),scratch(1024),memctl(36),ramcfg(4),spu(512),dma(128),timers(48),exp2(20); uint32_t irqMask=0,irqStatus=0; uint32_t cop0[32]={};cop0[12]=0x00400000;
  uint32_t hi=0,lo=0,cacheControl=0; Bytes isolatedCache(4096);
@@ -23,6 +70,7 @@ void boot(const Bytes& rom){
  unsigned pending=0;uint32_t pendingValue=0;
  auto read=[&](uint32_t a,unsigned n)->uint32_t{if(a==0xfffe0130&&n==4)return cacheControl;
  a&=0x1fffffff;
+ if(n==4&&a==0x1f801814)return gpu.stat();if(n==4&&a==0x1f801810)return gpu.readback;
  if((n==2||n==4)&&(a==0x1f801070||a==0x1f801074))return a==0x1f801070?irqStatus:irqMask;
  const Bytes* b=nullptr;size_t off=0;
  if(a<ram.size()){b=&ram;off=a;}
@@ -100,6 +148,7 @@ void boot(const Bytes& rom){
  if(op==42){for(unsigned i=0;i<=k;i++)ram[a+i]=uint8_t(rt>>(8*(3-k+i)));}
  else{for(unsigned i=k;i<4;i++)ram[a+i]=uint8_t(rt>>(8*(i-k)));}break;}
  case 40:case 41:case 43:{uint32_t va=rs+si,a=va&0x1fffffff;unsigned n=op==43?4:(op==41?2:1);
+ if(n==4&&a==0x1f801814){gpu.gp1(rt);break;}if(n==4&&a==0x1f801810){gpu.gp0(rt);break;}
  if(va==0xfffe0130&&n==4){cacheControl=rt;std::cout<<"CACHE control "<<std::hex<<rt<<" PC "<<p<<"\n";break;}
  if((cop0[12]&0x10000u)&&va<0xa0000000u&&a<ram.size()){if(a&(n-1))throw std::runtime_error("unaligned isolated store");for(unsigned i=0;i<n;i++)isolatedCache[(a+i)&4095]=uint8_t(rt>>(8*i));break;}Bytes* b=nullptr;size_t off=0;
  if(a<ram.size()){b=&ram;off=a;}
