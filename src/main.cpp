@@ -17,9 +17,9 @@ uint32_t word(const Bytes& b,size_t i){return uint32_t(b.at(i))|(uint32_t(b.at(i
 struct GPU {
  std::vector<uint16_t> vram=std::vector<uint16_t>(1024*512);
  uint32_t status=0x14802000, mode=0, origin=0, horizontal=0, vertical=0, readback=0;
- std::vector<uint32_t> packet; unsigned needed=0,x=0,y=0,w=0,h=0,pos=0,total=0; bool dirty=false;
+ std::vector<uint32_t> packet; unsigned needed=0,x=0,y=0,w=0,h=0,pos=0,total=0; bool dirty=false; uint64_t pixels=0,polygons=0;
  uint32_t stat() const {return status|0x14000000u;}
- void pixel(unsigned xx,unsigned yy,uint16_t v){vram[(yy&511)*1024+(xx&1023)]=v;dirty=true;}
+ void pixel(unsigned xx,unsigned yy,uint16_t v){vram[(yy&511)*1024+(xx&1023)]=v;dirty=true;++pixels;}
  void gp1(uint32_t v){
  unsigned op=v>>24;std::cout<<"GP1 "<<std::hex<<v<<"\n";
  switch(op){
@@ -50,7 +50,7 @@ struct GPU {
  auto mix=[&](int p,int q,int r){return int((int64_t(u)*p+int64_t(v)*q+int64_t(z)*r)/area)>>3;};
  pixel(xx,yy,uint16_t(mix(a.r,b.r,c.r)|(mix(a.g,b.g,c.g)<<5)|(mix(a.b,b.b,c.b)<<10)));
  }}
- void polygon(unsigned op){bool gouraud=op&16;unsigned count=(op&8)?4:3;Vertex p[4];for(unsigned i=0;i<count;i++)p[i]=vertex(packet[gouraud?2*i+1:i+1],packet[gouraud?2*i:0]);triangle(p[0],p[1],p[2]);if(count==4)triangle(p[1],p[2],p[3]);}
+ void polygon(unsigned op){++polygons;bool gouraud=op&16;unsigned count=(op&8)?4:3;Vertex p[4];for(unsigned i=0;i<count;i++)p[i]=vertex(packet[gouraud?2*i+1:i+1],packet[gouraud?2*i:0]);triangle(p[0],p[1],p[2]);if(count==4)triangle(p[1],p[2],p[3]);}
 
  void gp0(uint32_t v){
  if(total){for(unsigned i=0;i<2&&pos<total;i++,pos++)pixel(x+pos%w,y+pos/w,uint16_t(v>>(16*i)));if(pos==total){total=0;std::cout<<"GPU upload complete\n";}return;}
@@ -67,21 +67,21 @@ struct GPU {
  packet.clear();needed=0;
  }
  void dump() const {
- std::ofstream f("vram-v10.bmp",std::ios::binary);if(!f)return;
+ std::ofstream f("vram-v11.bmp",std::ios::binary);if(!f)return;
  auto put=[&](uint32_t v,unsigned n){for(unsigned i=0;i<n;i++)f.put(char(v>>(8*i)));};
  f.write("BM",2);put(54+1024*512*3,4);put(0,4);put(54,4);put(40,4);put(1024,4);put(512,4);put(1,2);put(24,2);put(0,4);put(1024*512*3,4);for(int i=0;i<4;i++)put(0,4);
  for(int j=511;j>=0;j--)for(unsigned i=0;i<1024;i++){uint16_t p=vram[j*1024+i];for(int s=10;s>=0;s-=5){unsigned a=(p>>s)&31;f.put(char((a<<3)|(a>>2)));}}
- std::cout<<"VRAM export dirty="<<dirty<<"\n";
+ std::cout<<"VRAM export dirty="<<dirty<<" polygons="<<std::dec<<polygons<<" pixel_writes="<<pixels<<"\n";
  }
  ~GPU(){dump();}
 };
 
 // Diagnostic interpreter, not a native recompiler. Stop on unknown hardware.
 void boot(const Bytes& rom){
- std::cout<<"System12Recomp V0.10 diagnostic; peripheral configuration shadows only\n";
+ std::cout<<"System12Recomp V0.11 diagnostic; experimental 8 MiB RAM; peripheral configuration shadows only\n";
  GPU gpu;
  uint32_t regs[32]={},pc=0xbfc00000,next=pc+4;
- Bytes ram(4*1024*1024),scratch(1024),memctl(36),ramcfg(4),spu(512),dma(128),timers(48),exp2(20); uint32_t irqMask=0,irqStatus=0; uint32_t cop0[32]={};cop0[12]=0x00400000;
+ Bytes ram(8*1024*1024),scratch(1024),memctl(36),ramcfg(4),spu(512),dma(128),timers(48),exp2(20); uint32_t irqMask=0,irqStatus=0; uint32_t cop0[32]={};cop0[12]=0x00400000;
  uint32_t hi=0,lo=0,cacheControl=0; Bytes isolatedCache(4096);
  unsigned step=0;uint32_t tracePC[16]={},traceOP[16]={};unsigned traced=0;
  struct Report{unsigned& step;uint32_t& pc;uint32_t* pcs;uint32_t* ops;unsigned& count;~Report(){std::cout<<"STOP context step="<<std::dec<<step<<" nextPC="<<std::hex<<pc<<"\n";unsigned start=count>16?count-16:0;for(unsigned i=start;i<count;i++)std::cout<<"TAIL "<<std::dec<<i<<" PC "<<std::hex<<pcs[i%16]<<" OP "<<ops[i%16]<<"\n";}} report{step,pc,tracePC,traceOP,traced};
