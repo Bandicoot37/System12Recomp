@@ -14,21 +14,36 @@ uint32_t word(const Bytes& b,size_t i){return uint32_t(b.at(i))|(uint32_t(b.at(i
 // Diagnostic interpreter, not a native recompiler. Stop on unknown hardware.
 void boot(const Bytes& rom){
  uint32_t regs[32]={},pc=0xbfc00000,next=pc+4;
+ Bytes ram(4*1024*1024); uint32_t cop0[32]={};cop0[12]=0x00400000;
+ unsigned pending=0;uint32_t pendingValue=0;
+ auto read=[&](uint32_t a,unsigned n)->uint32_t{a&=0x1fffffff;const Bytes* b=nullptr;size_t off=0;
+ if(a<ram.size()){b=&ram;off=a;}else if(a>=0x1fc00000){b=&rom;off=a-0x1fc00000;}
+ if(!b||off+n>b->size()||(a&(n-1)))throw std::runtime_error("unmapped or unaligned read "+std::to_string(a));
+ uint32_t v=0;for(unsigned i=0;i<n;i++)v|=uint32_t((*b)[off+i])<<(8*i);return v;};
  for(unsigned step=0;step<100000;step++){
  uint32_t p=pc,phys=p&0x1fffffff;
- if(phys<0x1fc00000||uint64_t(phys)-0x1fc00000+4>rom.size()||(p&3)){std::cout<<"STOP fetch "<<std::hex<<p<<"\n";return;}
- uint32_t w=word(rom,phys-0x1fc00000),op=w>>26,s=(w>>21)&31,t=(w>>16)&31,d=(w>>11)&31,imm=w&65535,si=imm|(imm&0x8000?0xffff0000u:0);
+ uint32_t w=read(p,4),op=w>>26,s=(w>>21)&31,t=(w>>16)&31,d=(w>>11)&31,imm=w&65535,si=imm|(imm&0x8000?0xffff0000u:0);
  pc=next;next=pc+4;
  if(step<256)std::cout<<"STEP "<<std::dec<<step<<" PC "<<std::hex<<p<<" OP "<<w<<"\n";
+ uint32_t rs=regs[s],rt=regs[t];if(pending)regs[pending]=pendingValue;pending=0;
  switch(op){
- case 0: if(w==0)break; if((w&63)==0x21)regs[d]=regs[s]+regs[t];else if((w&63)==0x25)regs[d]=regs[s]|regs[t];else if((w&63)==8)next=regs[s];else {std::cout<<"STOP SPECIAL "<<w<<"\n";return;}break;
+ case 0: if(w==0)break; if((w&63)==0x21)regs[d]=rs+rt;else if((w&63)==0x25)regs[d]=rs|rt;else if((w&63)==8)next=rs;else {std::cout<<"STOP SPECIAL "<<w<<"\n";return;}break;
  case 2:case 3:if(op==3)regs[31]=p+8;next=((p+4)&0xf0000000)|((w&0x3ffffff)<<2);break;
- case 4:case 5:if((regs[s]==regs[t])==(op==4))next=p+4+(si<<2);break;
- case 9:regs[t]=regs[s]+si;break;
- case 12:regs[t]=regs[s]&imm;break;
- case 13:regs[t]=regs[s]|imm;break;
+ case 4:case 5:if((rs==rt)==(op==4))next=p+4+(si<<2);break;
+ case 9:regs[t]=rs+si;break;
+ case 12:regs[t]=rs&imm;break;
+ case 13:regs[t]=rs|imm;break;
  case 15:regs[t]=imm<<16;break;
- case 43:{uint32_t a=(regs[s]+si)&0x1fffffff;std::cout<<"WRITE "<<std::hex<<a<<" = "<<regs[t]<<" PC "<<p<<"\n";if(a!=0x1f801010&&a!=0x1f801814){std::cout<<"STOP unmapped write\n";return;}std::cout<<"Observed initialization write (no device side effects)\n";break;}
+ case 32:case 33:case 35:case 36:case 37:{
+ unsigned n=op==35?4:(op==33||op==37?2:1);uint32_t v=read(rs+si,n);
+ if(op==32&&(v&128))v|=0xffffff00u;if(op==33&&(v&32768))v|=0xffff0000u;
+ pending=t;pendingValue=v;break;}
+ case 10:regs[t]=int32_t(rs)<int32_t(si);break;
+ case 11:regs[t]=rs<si;break;
+ case 14:regs[t]=rs^imm;break;
+ case 6:case 7:if(op==6?int32_t(rs)<=0:int32_t(rs)>0)next=p+4+(si<<2);break;
+ case 16:if(s==0){pending=t;pendingValue=cop0[d];}else if(s==4)cop0[d]=rt;else {std::cout<<"STOP COP0 "<<w<<"\n";return;}break;
+ case 40:case 41:case 43:{uint32_t a=(rs+si)&0x1fffffff;unsigned n=op==43?4:(op==41?2:1);if(a<ram.size()&&uint64_t(a)+n<=ram.size()&&!(a&(n-1))){for(unsigned i=0;i<n;i++)ram[a+i]=uint8_t(rt>>(8*i));break;}std::cout<<"WRITE "<<std::hex<<a<<" = "<<rt<<" PC "<<p<<"\n";if(n!=4||(a!=0x1f801010&&a!=0x1f801814)){std::cout<<"STOP unmapped write\n";return;}std::cout<<"Observed initialization write (no device side effects)\n";break;}
  default:std::cout<<"STOP unsupported opcode "<<std::hex<<op<<" at "<<p<<"\n";return;
  }regs[0]=0;
  }std::cout<<"STOP budget\n";
