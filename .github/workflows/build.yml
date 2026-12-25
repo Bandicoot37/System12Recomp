@@ -1,0 +1,14 @@
+name: Windows x64 V0.1
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake -S . -B build -A x64
+      - run: cmake --build build --config Release
+      - run: ./build/Release/System12Recomp.exe --selftest
+      - uses: actions/upload-artifact@v4
+        with:
+          name: System12Recomp-win64
+          path: build/Release/System12Recomp.exe
