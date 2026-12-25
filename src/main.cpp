@@ -1,4 +1,5 @@
 #include <iostream>
+#include <algorithm>
 #include <fstream>
 #include <vector>
 #include <filesystem>
@@ -34,22 +35,39 @@ struct GPU {
  case 9:break; // board-specific initial configuration, no modeled effect
  default:throw std::runtime_error("unsupported GP1 command "+std::to_string(op));
  }}
+
+ int left=0,top=0,right=1023,bottom=511,ox=0,oy=0;
+ struct Vertex{int x,y,r,g,b;};
+ static int sign11(unsigned v){return int(v&1023)-int(v&1024);}
+ Vertex vertex(uint32_t xy,uint32_t rgb){return {sign11(xy)+ox,sign11(xy>>16)+oy,int(rgb&255),int((rgb>>8)&255),int((rgb>>16)&255)};}
+ static int edge(Vertex a,Vertex b,int x,int y){return (b.x-a.x)*(y-a.y)-(b.y-a.y)*(x-a.x);}
+ void triangle(Vertex a,Vertex b,Vertex c){
+ int area=edge(a,b,c.x,c.y);if(!area)return;if(area<0){Vertex t=b;b=c;c=t;area=-area;}
+ int xmin=std::max(left,std::min(a.x,std::min(b.x,c.x))),xmax=std::min(right,std::max(a.x,std::max(b.x,c.x)));
+ int ymin=std::max(top,std::min(a.y,std::min(b.y,c.y))),ymax=std::min(bottom,std::max(a.y,std::max(b.y,c.y)));
+ for(int yy=ymin;yy<=ymax;yy++)for(int xx=xmin;xx<=xmax;xx++){
+ int u=edge(b,c,xx,yy),v=edge(c,a,xx,yy),z=edge(a,b,xx,yy);if(u<0||v<0||z<0)continue;
+ auto mix=[&](int p,int q,int r){return int((int64_t(u)*p+int64_t(v)*q+int64_t(z)*r)/area)>>3;};
+ pixel(xx,yy,uint16_t(mix(a.r,b.r,c.r)|(mix(a.g,b.g,c.g)<<5)|(mix(a.b,b.b,c.b)<<10)));
+ }}
+ void polygon(unsigned op){bool gouraud=op&16;unsigned count=(op&8)?4:3;Vertex p[4];for(unsigned i=0;i<count;i++)p[i]=vertex(packet[gouraud?2*i+1:i+1],packet[gouraud?2*i:0]);triangle(p[0],p[1],p[2]);if(count==4)triangle(p[1],p[2],p[3]);}
+
  void gp0(uint32_t v){
  if(total){for(unsigned i=0;i<2&&pos<total;i++,pos++)pixel(x+pos%w,y+pos/w,uint16_t(v>>(16*i)));if(pos==total){total=0;std::cout<<"GPU upload complete\n";}return;}
  if(packet.empty()){
  unsigned op=v>>24;std::cout<<"GP0 "<<std::hex<<v<<"\n";
  if(op==0||op==1)return;
- if(op>=0xe1&&op<=0xe6){if(op==0xe1)status=(status&~0x7ffu)|(v&0x7ff);if(op==0xe6)status=(status&~0x1800u)|((v&3)<<11);return;}
- if(op==2||op==0xa0)needed=3;else throw std::runtime_error("unsupported GP0 command "+std::to_string(op));
+ if(op>=0xe1&&op<=0xe6){if(op==0xe1)status=(status&~0x7ffu)|(v&0x7ff);if(op==0xe3){left=v&1023;top=(v>>10)&511;}if(op==0xe4){right=v&1023;bottom=(v>>10)&511;}if(op==0xe5){ox=sign11(v);oy=sign11(v>>11);}if(op==0xe6)status=(status&~0x1800u)|((v&3)<<11);return;}
+ if(op==2||op==0xa0)needed=3;else if(op>=0x20&&op<=0x3f&&!(op&6))needed=(op&16)?((op&8)?8:6):((op&8)?5:4);else throw std::runtime_error("unsupported GP0 command "+std::to_string(op));
  }
  packet.push_back(v);if(packet.size()!=needed)return;
- unsigned op=packet[0]>>24;x=packet[1]&1023;y=(packet[1]>>16)&511;
+ unsigned op=packet[0]>>24;if(op>=0x20&&op<=0x3f){polygon(op);packet.clear();needed=0;return;}x=packet[1]&1023;y=(packet[1]>>16)&511;
  if(op==2){x&=~15u;w=((packet[2]&1023)+15)&~15u;h=(packet[2]>>16)&511;uint32_t rgb=packet[0];uint16_t color=uint16_t(((rgb>>3)&31)|((rgb>>6)&0x3e0)|((rgb>>9)&0x7c00));for(unsigned j=0;j<h;j++)for(unsigned i=0;i<w;i++)pixel(x+i,y+j,color);}
  else{w=((packet[2]-1)&1023)+1;h=(((packet[2]>>16)-1)&511)+1;pos=0;total=w*h;}
  packet.clear();needed=0;
  }
  void dump() const {
- std::ofstream f("vram-v09.bmp",std::ios::binary);if(!f)return;
+ std::ofstream f("vram-v10.bmp",std::ios::binary);if(!f)return;
  auto put=[&](uint32_t v,unsigned n){for(unsigned i=0;i<n;i++)f.put(char(v>>(8*i)));};
  f.write("BM",2);put(54+1024*512*3,4);put(0,4);put(54,4);put(40,4);put(1024,4);put(512,4);put(1,2);put(24,2);put(0,4);put(1024*512*3,4);for(int i=0;i<4;i++)put(0,4);
  for(int j=511;j>=0;j--)for(unsigned i=0;i<1024;i++){uint16_t p=vram[j*1024+i];for(int s=10;s>=0;s-=5){unsigned a=(p>>s)&31;f.put(char((a<<3)|(a>>2)));}}
@@ -60,7 +78,7 @@ struct GPU {
 
 // Diagnostic interpreter, not a native recompiler. Stop on unknown hardware.
 void boot(const Bytes& rom){
- std::cout<<"System12Recomp V0.9 diagnostic; peripheral configuration shadows only\n";
+ std::cout<<"System12Recomp V0.10 diagnostic; peripheral configuration shadows only\n";
  GPU gpu;
  uint32_t regs[32]={},pc=0xbfc00000,next=pc+4;
  Bytes ram(4*1024*1024),scratch(1024),memctl(36),ramcfg(4),spu(512),dma(128),timers(48),exp2(20); uint32_t irqMask=0,irqStatus=0; uint32_t cop0[32]={};cop0[12]=0x00400000;
