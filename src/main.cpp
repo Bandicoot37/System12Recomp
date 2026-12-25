@@ -10,11 +10,16 @@
 #include <sstream>
 using Bytes=std::vector<uint8_t>;
 struct MDEC {
- uint32_t control=0;
- void writeControl(uint32_t v){if(v&0x80000000u)control=0;control=v&0x60000000u;}
- uint32_t status() const {return 0x80040000u|0xffffu|((control&0x40000000u)?0x10000000u:0);}
+ uint32_t control=0,command=0,remaining=0,pos=0;
+ uint8_t quant[128]={},scale[128]={};
+ void writeControl(uint32_t v){if(v&0x80000000u){command=remaining=pos=0;}control=v&0x60000000u;}
+ uint32_t status() const {return 0x80040000u|(remaining?0x20000000u:0)|((remaining-1)&0xffffu)|((control&0x40000000u)?0x10000000u:0);}
+ bool input(uint32_t v){if(!remaining){unsigned op=v>>29;if(op!=2&&op!=3)return false;command=op;pos=0;remaining=op==2?((v&1)?32:16):32;return true;}auto* dst=command==2?quant:scale;for(unsigned i=0;i<4;i++)dst[pos++]=uint8_t(v>>(8*i));--remaining;return true;}
 };
-static bool mdecTest(){MDEC m;if(m.status()!=0x8004ffffu)return false;m.writeControl(0x60000000);if(m.status()!=0x9004ffffu)return false;m.writeControl(0x80000000);return m.status()==0x8004ffffu&&m.control==0;}
+static uint32_t dmaWord(const Bytes& b,unsigned o){uint32_t v=0;for(unsigned i=0;i<4;i++)v|=uint32_t(b[o+i])<<(8*i);return v;}
+static void dmaPut(Bytes& b,unsigned o,uint32_t v){for(unsigned i=0;i<4;i++)b[o+i]=uint8_t(v>>(8*i));}
+static bool mdecDma(MDEC& m,const Bytes& ram,Bytes& dma,uint32_t chcr){uint32_t a=dmaWord(dma,0)&0x00ffffffu,bcr=dmaWord(dma,4);uint64_t count=uint64_t(bcr&65535)*(bcr>>16);if(!(chcr&1)||(chcr&2)||((chcr>>9)&3)!=1||!count||count>m.remaining||(a&3)||uint64_t(a)+count*4>ram.size())return false;for(uint64_t i=0;i<count;i++)if(!m.input(dmaWord(ram,a+unsigned(i*4))))return false;dmaPut(dma,0,(a+uint32_t(count*4))&0xffffff);dmaPut(dma,4,bcr&65535);dmaPut(dma,8,chcr&~0x11000000u);uint32_t dicr=dmaWord(dma,0x74);if(dicr&0x10000u)dicr|=0x1000000u;if((dicr&0x8000u)||((dicr&0x800000u)&&((dicr>>16)&(dicr>>24)&127)))dicr|=0x80000000u;dmaPut(dma,0x74,dicr);return true;}
+static bool mdecTest(){MDEC m;Bytes ram(128),dma(128);for(unsigned i=0;i<128;i++)ram[i]=uint8_t(i);if(m.status()!=0x8004ffffu||!m.input(0x40000001)||m.remaining!=32)return false;dmaPut(dma,4,0x10020);if(!mdecDma(m,ram,dma,0x01000201)||m.remaining||m.quant[127]!=127||dmaWord(dma,8)!=0x201)return false;if(!m.input(0x60000000)||!mdecDma(m,ram,(dmaPut(dma,0,0),dmaPut(dma,4,0x10020),dma),0x01000201)||m.scale[127]!=127)return false;m.writeControl(0x80000000);return m.status()==0x8004ffffu;}
 struct GTE {
  uint32_t data[32]={},ctrl[32]={};
  static uint32_t sx(uint32_t v){return uint32_t(int32_t(int16_t(v)));}
@@ -87,7 +92,7 @@ struct GPU {
  packet.clear();needed=0;
  }
  void dump() const {
- std::ofstream f("vram-v26.bmp",std::ios::binary);if(!f)return;
+ std::ofstream f("vram-v27.bmp",std::ios::binary);if(!f)return;
  auto put=[&](uint32_t v,unsigned n){for(unsigned i=0;i<n;i++)f.put(char(v>>(8*i)));};
  f.write("BM",2);put(54+1024*512*3,4);put(0,4);put(54,4);put(40,4);put(1024,4);put(512,4);put(1,2);put(24,2);put(0,4);put(1024*512*3,4);for(int i=0;i<4;i++)put(0,4);
  for(int j=511;j>=0;j--)for(unsigned i=0;i<1024;i++){uint16_t p=vram[j*1024+i];for(int s=10;s>=0;s-=5){unsigned a=(p>>s)&31;f.put(char((a<<3)|(a>>2)));}}
@@ -98,13 +103,13 @@ struct GPU {
 
 // Diagnostic interpreter, not a native recompiler. Stop on unknown hardware.
 void boot(const Bytes& rom,bool probe){
- std::cout<<"System12Recomp V0.26 diagnostic; ROM writes ignored; 4 MiB RAM; experimental unmapped probe reads; peripheral configuration shadows only\n";
+ std::cout<<"System12Recomp V0.27 diagnostic; ROM writes ignored; 4 MiB RAM; experimental unmapped probe reads; peripheral configuration shadows only\n";
  GPU gpu;
  uint32_t regs[32]={},pc=0xbfc00000,next=pc+4;bool delaySlot=false;uint64_t exceptions=0;
  Bytes ram(4*1024*1024),scratch(1024),memctl(36),ramcfg(4),spu(512),dma(128),timers(48),exp2(20),shared(0x10000),eeprom(0x1000,0xff); uint32_t bankSelect=0,dmaOffset=0; uint32_t irqMask=0,irqStatus=0; MDEC mdec;GTE gte;uint64_t gteTransfers=0;uint32_t cop0[32]={};cop0[12]=0x00400000;
  uint32_t hi=0,lo=0,cacheControl=0; Bytes isolatedCache(4096);
  uint64_t step=0;uint32_t tracePC[16]={},traceOP[16]={};uint64_t traced=0;uint64_t nopWrites=0,loopVisits=0;
- struct Report{uint64_t& step;uint32_t& pc;uint32_t* pcs;uint32_t* ops;uint64_t& count;uint32_t* regs;Bytes& ram;Bytes& shared;const Bytes& rom;uint64_t& nopWrites;uint64_t& loopVisits;~Report(){std::cout<<"SYSTEM12 nop writes total="<<std::dec<<nopWrites<<" startup loop visits="<<loopVisits<<"\n";std::cout<<"STOP context step="<<std::dec<<step<<" nextPC="<<std::hex<<pc<<"\n";for(unsigned i=0;i<32;i++)std::cout<<"REG r"<<std::dec<<i<<"="<<std::hex<<regs[i]<<"\n";std::ofstream sh("shared-v26.bin",std::ios::binary);sh.write(reinterpret_cast<const char*>(shared.data()),shared.size());for(unsigned a=0x20700;a<0x20d00;a+=4){uint32_t w=0;for(unsigned j=0;j<4;j++)w|=uint32_t(rom[a+j])<<(8*j);std::cout<<"TESTROM "<<std::hex<<(0x1fc00000u+a)<<" OP "<<w<<"\n";}std::ofstream dump("ram-v26.bin",std::ios::binary);dump.write(reinterpret_cast<const char*>(ram.data()),ram.size());for(unsigned a=0x7000;a<0x70c0;a+=4){uint32_t w=0;for(unsigned j=0;j<4;j++)w|=uint32_t(ram[a+j])<<(8*j);std::cout<<"ROUTINE "<<std::hex<<a<<" OP "<<w<<"\n";}if(rom.size()>=0x4380){std::cout<<"REFERENCE bytes ";for(unsigned a=0x433c;a<0x4346;a++)std::cout<<std::hex<<unsigned(rom[a])<<" ";std::cout<<" ASCII ";for(unsigned a=0x433c;a<0x4346;a++)std::cout<<char(rom[a]>=32&&rom[a]<127?rom[a]:46);std::cout<<"\n";for(unsigned a=0x21c0;a<0x22c0;a+=4){uint32_t w=0;for(unsigned j=0;j<4;j++)w|=uint32_t(rom[a+j])<<(8*j);std::cout<<"CALLER "<<std::hex<<(0xbfc00000u+a)<<" OP "<<w<<"\n";}}uint64_t start=count>16?count-16:0;for(uint64_t i=start;i<count;i++)std::cout<<"TAIL "<<std::dec<<i<<" PC "<<std::hex<<pcs[i%16]<<" OP "<<ops[i%16]<<"\n";}} report{step,pc,tracePC,traceOP,traced,regs,ram,shared,rom,nopWrites,loopVisits};
+ struct Report{uint64_t& step;uint32_t& pc;uint32_t* pcs;uint32_t* ops;uint64_t& count;uint32_t* regs;Bytes& ram;Bytes& shared;const Bytes& rom;uint64_t& nopWrites;uint64_t& loopVisits;~Report(){std::cout<<"SYSTEM12 nop writes total="<<std::dec<<nopWrites<<" startup loop visits="<<loopVisits<<"\n";std::cout<<"STOP context step="<<std::dec<<step<<" nextPC="<<std::hex<<pc<<"\n";for(unsigned i=0;i<32;i++)std::cout<<"REG r"<<std::dec<<i<<"="<<std::hex<<regs[i]<<"\n";std::ofstream sh("shared-v27.bin",std::ios::binary);sh.write(reinterpret_cast<const char*>(shared.data()),shared.size());for(unsigned a=0x20700;a<0x20d00;a+=4){uint32_t w=0;for(unsigned j=0;j<4;j++)w|=uint32_t(rom[a+j])<<(8*j);std::cout<<"TESTROM "<<std::hex<<(0x1fc00000u+a)<<" OP "<<w<<"\n";}std::ofstream dump("ram-v27.bin",std::ios::binary);dump.write(reinterpret_cast<const char*>(ram.data()),ram.size());for(unsigned a=0x7000;a<0x70c0;a+=4){uint32_t w=0;for(unsigned j=0;j<4;j++)w|=uint32_t(ram[a+j])<<(8*j);std::cout<<"ROUTINE "<<std::hex<<a<<" OP "<<w<<"\n";}if(rom.size()>=0x4380){std::cout<<"REFERENCE bytes ";for(unsigned a=0x433c;a<0x4346;a++)std::cout<<std::hex<<unsigned(rom[a])<<" ";std::cout<<" ASCII ";for(unsigned a=0x433c;a<0x4346;a++)std::cout<<char(rom[a]>=32&&rom[a]<127?rom[a]:46);std::cout<<"\n";for(unsigned a=0x21c0;a<0x22c0;a+=4){uint32_t w=0;for(unsigned j=0;j<4;j++)w|=uint32_t(rom[a+j])<<(8*j);std::cout<<"CALLER "<<std::hex<<(0xbfc00000u+a)<<" OP "<<w<<"\n";}}uint64_t start=count>16?count-16:0;for(uint64_t i=start;i<count;i++)std::cout<<"TAIL "<<std::dec<<i<<" PC "<<std::hex<<pcs[i%16]<<" OP "<<ops[i%16]<<"\n";}} report{step,pc,tracePC,traceOP,traced,regs,ram,shared,rom,nopWrites,loopVisits};
  unsigned pending=0;uint32_t pendingValue=0;
  auto read=[&](uint32_t a,unsigned n)->uint32_t{if(a==0xfffe0130&&n==4)return cacheControl;
  a&=0x1fffffff;
@@ -206,7 +211,7 @@ void boot(const Bytes& rom,bool probe){
  else{for(unsigned i=k;i<4;i++)ram[a+i]=uint8_t(rt>>(8*(i-k)));}break;}
  case 40:case 41:case 43:{uint32_t va=rs+si,a=va&0x1fffffff;unsigned n=op==43?4:(op==41?2:1);
  if(n==4&&a==0x1f801824){mdec.writeControl(rt);std::cout<<"MDEC control "<<std::hex<<rt<<" status "<<mdec.status()<<" PC "<<p<<"\n";break;}
- if(n==4&&a==0x1f801820){std::cout<<"STOP MDEC command "<<std::hex<<rt<<" PC "<<p<<"\n";return;}
+ if(n==4&&a==0x1f801820){if(!mdec.input(rt)){std::cout<<"STOP MDEC command "<<std::hex<<rt<<" PC "<<p<<"\n";return;}std::cout<<"MDEC input "<<std::hex<<rt<<" remaining "<<mdec.remaining<<"\n";break;}
  if(n==4&&a==0x1f801814){gpu.gp1(rt);break;}if(n==4&&a==0x1f801810){gpu.gp0(rt);break;}
  if(va==0xfffe0130&&n==4){cacheControl=rt;std::cout<<"CACHE control "<<std::hex<<rt<<" PC "<<p<<"\n";break;}
  if((cop0[12]&0x10000u)&&va<0xa0000000u&&a<ram.size()){if(a&(n-1))throw std::runtime_error("unaligned isolated store");for(unsigned i=0;i<n;i++)isolatedCache[(a+i)&4095]=uint8_t(rt>>(8*i));break;}Bytes* b=nullptr;size_t off=0;
@@ -223,6 +228,7 @@ void boot(const Bytes& rom,bool probe){
  // PSX POST output; historical MAME System 12 maps this word as write-no-op.
  if(a>=0x1f802040&&a+n<=0x1f802044&&!(a&(n-1))){std::cout<<"POST write "<<std::hex<<a<<" = "<<rt<<" PC "<<p<<" step "<<std::dec<<step<<"\n";break;}
  if((n==2||n==4)&&(a==0x1f801070||a==0x1f801074)){if(a==0x1f801070)irqStatus&=rt;else irqMask=rt&0x7ff;std::cout<<"IRQ config "<<std::hex<<a<<" = "<<rt<<" PC "<<p<<"\n";break;}
+ if(b==&dma&&n==4&&off==8&&(rt&0x01000000u)){if(!mdecDma(mdec,ram,dma,rt)){std::cout<<"STOP unsupported MDEC DMA0 "<<std::hex<<rt<<"\n";return;}if(dmaWord(dma,0x74)&0x80000000u)irqStatus|=8;std::cout<<"MDEC DMA0 complete remaining "<<std::hex<<mdec.remaining<<"\n";break;}
  if(b==&dma&&n==4&&(off%16)==8&&off<112&&(rt&0x01000000u)){std::cout<<"STOP DMA start not implemented channel "<<std::dec<<off/16<<" control "<<std::hex<<rt<<" PC "<<p<<"\n";return;}
  if(b==&spu&&off==0x1a8){std::cout<<"STOP SPU transfer not implemented PC "<<p<<"\n";return;}
  if(!(a&(n-1))&&((a>=0x1f1bff08&&uint64_t(a)+n<=0x1f1bff10)||(a>=0x1f008000&&uint64_t(a)+n<=0x1f008004)||(a>=0x1f010000&&uint64_t(a)+n<=0x1f010004)||(a>=0x1f018000&&uint64_t(a)+n<=0x1f018004))){++nopWrites;if(nopWrites<=16||nopWrites%100000==0)std::cout<<"SYSTEM12 nop write "<<std::hex<<a<<" = "<<rt<<" count="<<std::dec<<nopWrites<<"\n";break;}
