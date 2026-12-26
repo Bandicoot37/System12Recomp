@@ -173,9 +173,9 @@ public:
  D3D11_UNORDERED_ACCESS_VIEW_DESC u{};u.Format=DXGI_FORMAT_UNKNOWN;u.ViewDimension=D3D11_UAV_DIMENSION_BUFFER;u.Buffer.NumElements=1024*512;check(dev->CreateUnorderedAccessView(buffer.Get(),&u,&uav));
  d.Usage=D3D11_USAGE_STAGING;d.BindFlags=0;d.CPUAccessFlags=D3D11_CPU_ACCESS_READ;d.MiscFlags=0;d.StructureByteStride=0;check(dev->CreateBuffer(&d,nullptr,&staging));d={};d.ByteWidth=128;d.Usage=D3D11_USAGE_DEFAULT;d.BindFlags=D3D11_BIND_CONSTANT_BUFFER;check(dev->CreateBuffer(&d,nullptr,&params));
  }
- bool pending=false;uint64_t dispatches=0,flushes=0;
- void draw(std::vector<uint16_t>& v,const int* p,unsigned w,unsigned h){if(!pending){std::vector<uint32_t> data(v.begin(),v.end());ctx->UpdateSubresource(buffer.Get(),0,nullptr,data.data(),0,0);pending=true;}ctx->UpdateSubresource(params.Get(),0,nullptr,p,0,0);ctx->CSSetShader(shader.Get(),nullptr,0);ID3D11Buffer* cb[]={params.Get()};ctx->CSSetConstantBuffers(0,1,cb);ID3D11UnorderedAccessView* u[]={uav.Get()};ctx->CSSetUnorderedAccessViews(0,1,u,nullptr);ctx->Dispatch((w+7)/8,(h+7)/8,1);u[0]=nullptr;ctx->CSSetUnorderedAccessViews(0,1,u,nullptr);++dispatches;}
- void sync(std::vector<uint16_t>& v){if(!pending)return;ctx->CopyResource(staging.Get(),buffer.Get());D3D11_MAPPED_SUBRESOURCE m{};check(ctx->Map(staging.Get(),0,D3D11_MAP_READ,0,&m));auto p=static_cast<const uint32_t*>(m.pData);for(size_t i=0;i<v.size();i++)v[i]=uint16_t(p[i]);ctx->Unmap(staging.Get(),0);pending=false;++flushes;}
+ bool pending=false;uint64_t dispatches=0,flushes=0,syncNs=0,uploadNs=0;
+ void draw(std::vector<uint16_t>& v,const int* p,unsigned w,unsigned h){if(!pending){auto begin=std::chrono::steady_clock::now();std::vector<uint32_t> data(v.begin(),v.end());ctx->UpdateSubresource(buffer.Get(),0,nullptr,data.data(),0,0);pending=true;uploadNs+=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-begin).count();}ctx->UpdateSubresource(params.Get(),0,nullptr,p,0,0);ctx->CSSetShader(shader.Get(),nullptr,0);ID3D11Buffer* cb[]={params.Get()};ctx->CSSetConstantBuffers(0,1,cb);ID3D11UnorderedAccessView* u[]={uav.Get()};ctx->CSSetUnorderedAccessViews(0,1,u,nullptr);ctx->Dispatch((w+7)/8,(h+7)/8,1);u[0]=nullptr;ctx->CSSetUnorderedAccessViews(0,1,u,nullptr);++dispatches;}
+ void sync(std::vector<uint16_t>& v){if(!pending)return;auto begin=std::chrono::steady_clock::now();ctx->CopyResource(staging.Get(),buffer.Get());D3D11_MAPPED_SUBRESOURCE m{};check(ctx->Map(staging.Get(),0,D3D11_MAP_READ,0,&m));auto p=static_cast<const uint32_t*>(m.pData);for(size_t i=0;i<v.size();i++)v[i]=uint16_t(p[i]);ctx->Unmap(staging.Get(),0);pending=false;++flushes;syncNs+=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-begin).count();}
 };
 #endif
 struct GPU {
@@ -280,7 +280,8 @@ struct GPU {
  void copyVram(){unsigned sx=packet[1]&1023,sy=(packet[1]>>16)&511,dx=packet[2]&1023,dy=(packet[2]>>16)&511,ww=((packet[3]-1)&1023)+1,hh=(((packet[3]>>16)-1)&511)+1;std::vector<uint16_t> temp;temp.reserve(ww*hh);for(unsigned j=0;j<hh;j++)for(unsigned i=0;i<ww;i++)temp.push_back(vram[((sy+j)&511)*1024+((sx+i)&1023)]);for(unsigned j=0;j<hh;j++)for(unsigned i=0;i<ww;i++){unsigned xx=(dx+i)&1023,yy=(dy+j)&511;if((status&0x1000)&&(vram[yy*1024+xx]&0x8000))continue;pixel(xx,yy,temp[j*ww+i]|((status&0x800)?0x8000:0));}std::cout<<"VRAM copy "<<std::dec<<ww<<"x"<<hh<<"\n";}
 
  void gp0(uint32_t v){
- if(total|| (packet.empty() && !((v>>24)>=0x20&&(v>>24)<=0x3f)))sync();
+ if(total)sync();
+ // State-only commands do not access VRAM. Synchronize only before CPU drawing or transfers.
  if(total){for(unsigned i=0;i<2&&pos<total;i++,pos++)pixel(x+pos%w,y+pos/w,uint16_t(v>>(16*i)));if(pos==total){total=0;static uint64_t uploads=0;if(++uploads<=32||uploads%256==0)std::cout<<"GPU upload complete\n";}return;}
  if(packet.empty()){
  unsigned op=v>>24;static uint64_t commands=0;if(++commands<=256||commands%4096==0)std::cout<<"GP0 "<<std::hex<<v<<"\n";
@@ -289,7 +290,7 @@ struct GPU {
  if(op==2||op==0xa0)needed=3;else if(op>=0x80&&op<=0x9f)needed=4;else if(op>=0x20&&op<=0x3f){unsigned n=(op&8)?4:3;needed=1+n+((op&4)?n:0)+((op&16)?n-1:0);}else if((op>=0x40&&op<=0x47)||(op>=0x50&&op<=0x57))needed=(op&16)?4:3;else if(op>=0x60&&op<=0x7f)needed=2+((op&4)?1:0)+(((op>>3)&3)?0:1);else throw std::runtime_error("unsupported GP0 command "+std::to_string(op));
  }
  packet.push_back(v);if(packet.size()!=needed)return;
- unsigned op=packet[0]>>24;if((op>=0x40&&op<=0x47)||(op>=0x50&&op<=0x57)){line(op);packet.clear();needed=0;return;}if(op>=0x80&&op<=0x9f){copyVram();packet.clear();needed=0;return;}if(op>=0x60&&op<=0x7f){rectangle(op);packet.clear();needed=0;return;}if(op>=0x20&&op<=0x3f){polygon(op);packet.clear();needed=0;return;}x=packet[1]&1023;y=(packet[1]>>16)&511;
+ unsigned op=packet[0]>>24;if(op<0x20||op>0x3f)sync();if((op>=0x40&&op<=0x47)||(op>=0x50&&op<=0x57)){line(op);packet.clear();needed=0;return;}if(op>=0x80&&op<=0x9f){copyVram();packet.clear();needed=0;return;}if(op>=0x60&&op<=0x7f){rectangle(op);packet.clear();needed=0;return;}if(op>=0x20&&op<=0x3f){polygon(op);packet.clear();needed=0;return;}x=packet[1]&1023;y=(packet[1]>>16)&511;
  if(op==2){x&=~15u;w=((packet[2]&1023)+15)&~15u;h=(packet[2]>>16)&511;uint32_t rgb=packet[0];uint16_t color=uint16_t(((rgb>>3)&31)|((rgb>>6)&0x3e0)|((rgb>>9)&0x7c00));for(unsigned j=0;j<h;j++)for(unsigned i=0;i<w;i++)pixel(x+i,y+j,color);}
  else{w=((packet[2]-1)&1023)+1;h=(((packet[2]>>16)-1)&511)+1;pos=0;total=w*h;}
  packet.clear();needed=0;
@@ -306,7 +307,7 @@ struct GPU {
  std::cout<<"DISPLAY "<<path<<" "<<std::dec<<ww<<"x"<<hh<<" origin="<<bx<<","<<by<<" mode="<<std::hex<<mode<<" disabled="<<bool(status&0x800000)<<"\n";
  }
  void dump() const {
- std::ofstream f("vram-v52.bmp",std::ios::binary);if(!f)return;
+ std::ofstream f("vram-v53.bmp",std::ios::binary);if(!f)return;
  auto put=[&](uint32_t v,unsigned n){for(unsigned i=0;i<n;i++)f.put(char(v>>(8*i)));};
  f.write("BM",2);put(54+1024*512*3,4);put(0,4);put(54,4);put(40,4);put(1024,4);put(512,4);put(1,2);put(24,2);put(0,4);put(1024*512*3,4);for(int i=0;i<4;i++)put(0,4);
  for(int j=511;j>=0;j--)for(unsigned i=0;i<1024;i++){uint16_t p=vram[j*1024+i];for(int s=10;s>=0;s-=5){unsigned a=(p>>s)&31;f.put(char((a<<3)|(a>>2)));}}
@@ -314,9 +315,9 @@ struct GPU {
  }
  bool exportOnExit=true;~GPU(){if(exportOnExit){sync();
 #ifdef _WIN32
- if(hw)std::cout<<"D3D11 dispatches="<<std::dec<<hw->dispatches<<" syncs="<<hw->flushes<<"\n";
+ if(hw)std::cout<<"D3D11 dispatches="<<std::dec<<hw->dispatches<<" syncs="<<hw->flushes<<" sync_ms="<<hw->syncNs/1000000<<" upload_ms="<<hw->uploadNs/1000000<<"\n";
 #endif
- dump();displayDump("display-v52.bmp");}}
+ dump();displayDump("display-v53.bmp");}}
 };
 
 #ifdef _WIN32
@@ -334,15 +335,15 @@ class LiveWindow {
   return DefWindowProcW(win,msg,wp,lp);
  }
 public:
- explicit LiveWindow(bool enabled){if(!enabled)return;WNDCLASSW wc{};wc.lpfnWndProc=proc;wc.hInstance=GetModuleHandleW(nullptr);wc.lpszClassName=L"System12Live";wc.hCursor=LoadCursorW(nullptr,MAKEINTRESOURCEW(32512));RegisterClassW(&wc);RECT rc{0,0,800,600};AdjustWindowRect(&rc,WS_OVERLAPPEDWINDOW,FALSE);hwnd=CreateWindowExW(0,wc.lpszClassName,L"Ghoul Panic - System12Recomp V0.52",WS_OVERLAPPEDWINDOW|WS_VISIBLE,CW_USEDEFAULT,CW_USEDEFAULT,rc.right-rc.left,rc.bottom-rc.top,nullptr,nullptr,wc.hInstance,this);if(!hwnd)throw std::runtime_error("Cannot create Windows display");}
+ explicit LiveWindow(bool enabled){if(!enabled)return;WNDCLASSW wc{};wc.lpfnWndProc=proc;wc.hInstance=GetModuleHandleW(nullptr);wc.lpszClassName=L"System12Live";wc.hCursor=LoadCursorW(nullptr,MAKEINTRESOURCEW(32512));RegisterClassW(&wc);RECT rc{0,0,800,600};AdjustWindowRect(&rc,WS_OVERLAPPEDWINDOW,FALSE);hwnd=CreateWindowExW(0,wc.lpszClassName,L"Ghoul Panic - System12Recomp V0.53",WS_OVERLAPPEDWINDOW|WS_VISIBLE,CW_USEDEFAULT,CW_USEDEFAULT,rc.right-rc.left,rc.bottom-rc.top,nullptr,nullptr,wc.hInstance,this);if(!hwnd)throw std::runtime_error("Cannot create Windows display");}
  ~LiveWindow(){if(hwnd)DestroyWindow(hwnd);}
  bool pump(){MSG msg;while(PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)){TranslateMessage(&msg);DispatchMessageW(&msg);}return !closed;}
- void present(const GPU& g){if(!hwnd)return;auto now=std::chrono::steady_clock::now();double elapsed=std::chrono::duration<double>(now-lastTitle).count();if(elapsed>=1){auto frame=g.videoStep/564480;std::wstring title=L"Ghoul Panic - "+std::to_wstring(unsigned((frame-lastFrame)/elapsed))+L" virtual FPS | "+std::to_wstring((g.videoStep-lastStep)/elapsed/1e6).substr(0,5)+L" MIPS";SetWindowTextW(hwnd,title.c_str());lastTitle=now;lastStep=g.videoStep;lastFrame=frame;}if(now-lastPaint<std::chrono::milliseconds(16))return;lastPaint=now;unsigned div=(g.mode&0x40)?7:((g.mode&3)==0?10:(g.mode&3)==1?8:(g.mode&3)==2?5:4);unsigned hs=g.horizontal&4095,he=(g.horizontal>>12)&4095,vs=g.vertical&1023,ve=(g.vertical>>10)&1023;w=he>hs?std::min(640u,(he-hs)/div):256u;h=ve>vs?std::min(512u,(ve-vs)*((g.mode&0x24)==0x24?2:1)):240u;pixels.resize(w*h);unsigned bx=g.origin&1023,by=(g.origin>>10)&511;
+ void present(GPU& g){if(!hwnd)return;auto now=std::chrono::steady_clock::now();double elapsed=std::chrono::duration<double>(now-lastTitle).count();if(elapsed>=1){auto frame=g.videoStep/564480;std::wstring title=L"Ghoul Panic - "+std::to_wstring(unsigned((frame-lastFrame)/elapsed))+L" virtual FPS | "+std::to_wstring((g.videoStep-lastStep)/elapsed/1e6).substr(0,5)+L" MIPS";SetWindowTextW(hwnd,title.c_str());lastTitle=now;lastStep=g.videoStep;lastFrame=frame;}if(now-lastPaint<std::chrono::milliseconds(16))return;lastPaint=now;g.sync();unsigned div=(g.mode&0x40)?7:((g.mode&3)==0?10:(g.mode&3)==1?8:(g.mode&3)==2?5:4);unsigned hs=g.horizontal&4095,he=(g.horizontal>>12)&4095,vs=g.vertical&1023,ve=(g.vertical>>10)&1023;w=he>hs?std::min(640u,(he-hs)/div):256u;h=ve>vs?std::min(512u,(ve-vs)*((g.mode&0x24)==0x24?2:1)):240u;pixels.resize(w*h);unsigned bx=g.origin&1023,by=(g.origin>>10)&511;
  for(unsigned y=0;y<h;y++){unsigned row=((by+y)&511)*1024;for(unsigned x=0;x<w;x++){uint32_t rgb=0;if(!(g.status&0x800000)){if(g.mode&16){auto byte=[&](unsigned b){b&=2047;return unsigned(g.vram[row+b/2]>>((b&1)*8))&255;};unsigned b=bx*2+x*3;rgb=(byte(b)<<16)|(byte(b+1)<<8)|byte(b+2);}else{uint16_t p=g.vram[row+((bx+x)&1023)];auto expand=[](unsigned a){return (a<<3)|(a>>2);};rgb=(expand(p&31)<<16)|(expand((p>>5)&31)<<8)|expand((p>>10)&31);}}pixels[y*w+x]=rgb;}}
  InvalidateRect(hwnd,nullptr,FALSE);}
 };
 #else
-class LiveWindow {public:explicit LiveWindow(bool enabled){if(enabled)throw std::runtime_error("Live window requires Windows");}bool pump(){return true;}void present(const GPU&){}};
+class LiveWindow {public:explicit LiveWindow(bool enabled){if(enabled)throw std::runtime_error("Live window requires Windows");}bool pump(){return true;}void present(GPU&){}};
 #endif
 
 
@@ -369,13 +370,13 @@ static uint32_t bankRead(const Bytes& data,uint32_t bank,uint32_t offset,unsigne
 static bool bankTest(){Bytes b(0x800000);b[0]=1;b[0x200000]=2;b[0x600000]=3;b[0x600001]=4;try{if(bankRead(b,0,0,1)!=1||bankRead(b,1,0,1)!=2||bankRead(b,3,0,2)!=0x403)return false;bankRead(b,4,0,1);return false;}catch(const std::runtime_error&){return true;}}
 void boot(const Bytes& rom,const Bytes& data,bool probe,bool live,uint64_t budget,bool captures){
  LiveWindow window(live);
- std::cout<<"System12Recomp V0.52 diagnostic; ROM writes ignored; 4 MiB RAM; experimental unmapped probe reads; peripheral configuration shadows only\n";
+ std::cout<<"System12Recomp V0.53 diagnostic; ROM writes ignored; 4 MiB RAM; experimental unmapped probe reads; peripheral configuration shadows only\n";
  GPU gpu;if(hardwareRenderer)gpu.enableHardware();GunIO guns;McuProbe mcu;
  uint32_t regs[32]={},pc=0xbfc00000,next=pc+4;bool delaySlot=false;uint64_t exceptions=0;
  Bytes ram(4*1024*1024),scratch(1024),memctl(36),ramcfg(4),spu(512),dma(128),timers(48),exp2(20),shared(0x10000),eeprom(0x1000,0xff); uint32_t bankSelect=0,dmaOffset=0; uint32_t irqMask=0,irqStatus=0; MDEC mdec;GTE gte;uint64_t gteTransfers=0;uint32_t cop0[32]={};cop0[12]=0x00400000;
  uint32_t hi=0,lo=0,cacheControl=0; Bytes isolatedCache(4096);
  uint64_t step=0;uint32_t tracePC[16]={},traceOP[16]={};uint64_t traced=0;uint64_t nopWrites=0,loopVisits=0;
- struct Report{uint64_t& step;uint32_t& pc;uint32_t* pcs;uint32_t* ops;uint64_t& count;uint32_t* regs;Bytes& ram;Bytes& shared;const Bytes& rom;uint64_t& nopWrites;uint64_t& loopVisits;~Report(){std::cout<<"SYSTEM12 nop writes total="<<std::dec<<nopWrites<<" startup loop visits="<<loopVisits<<"\n";std::cout<<"STOP context step="<<std::dec<<step<<" nextPC="<<std::hex<<pc<<"\n";for(unsigned i=0;i<32;i++)std::cout<<"REG r"<<std::dec<<i<<"="<<std::hex<<regs[i]<<"\n";std::ofstream sh("shared-v52.bin",std::ios::binary);sh.write(reinterpret_cast<const char*>(shared.data()),shared.size());for(unsigned a=0x20700;a<0x20d00;a+=4){uint32_t w=0;for(unsigned j=0;j<4;j++)w|=uint32_t(rom[a+j])<<(8*j);std::cout<<"TESTROM "<<std::hex<<(0x1fc00000u+a)<<" OP "<<w<<"\n";}std::ofstream dump("ram-v52.bin",std::ios::binary);dump.write(reinterpret_cast<const char*>(ram.data()),ram.size());for(unsigned a=0x7000;a<0x70c0;a+=4){uint32_t w=0;for(unsigned j=0;j<4;j++)w|=uint32_t(ram[a+j])<<(8*j);std::cout<<"ROUTINE "<<std::hex<<a<<" OP "<<w<<"\n";}if(rom.size()>=0x4380){std::cout<<"REFERENCE bytes ";for(unsigned a=0x433c;a<0x4346;a++)std::cout<<std::hex<<unsigned(rom[a])<<" ";std::cout<<" ASCII ";for(unsigned a=0x433c;a<0x4346;a++)std::cout<<char(rom[a]>=32&&rom[a]<127?rom[a]:46);std::cout<<"\n";for(unsigned a=0x21c0;a<0x22c0;a+=4){uint32_t w=0;for(unsigned j=0;j<4;j++)w|=uint32_t(rom[a+j])<<(8*j);std::cout<<"CALLER "<<std::hex<<(0xbfc00000u+a)<<" OP "<<w<<"\n";}}uint64_t start=count>16?count-16:0;for(uint64_t i=start;i<count;i++)std::cout<<"TAIL "<<std::dec<<i<<" PC "<<std::hex<<pcs[i%16]<<" OP "<<ops[i%16]<<"\n";}} report{step,pc,tracePC,traceOP,traced,regs,ram,shared,rom,nopWrites,loopVisits};
+ struct Report{uint64_t& step;uint32_t& pc;uint32_t* pcs;uint32_t* ops;uint64_t& count;uint32_t* regs;Bytes& ram;Bytes& shared;const Bytes& rom;uint64_t& nopWrites;uint64_t& loopVisits;~Report(){std::cout<<"SYSTEM12 nop writes total="<<std::dec<<nopWrites<<" startup loop visits="<<loopVisits<<"\n";std::cout<<"STOP context step="<<std::dec<<step<<" nextPC="<<std::hex<<pc<<"\n";for(unsigned i=0;i<32;i++)std::cout<<"REG r"<<std::dec<<i<<"="<<std::hex<<regs[i]<<"\n";std::ofstream sh("shared-v53.bin",std::ios::binary);sh.write(reinterpret_cast<const char*>(shared.data()),shared.size());for(unsigned a=0x20700;a<0x20d00;a+=4){uint32_t w=0;for(unsigned j=0;j<4;j++)w|=uint32_t(rom[a+j])<<(8*j);std::cout<<"TESTROM "<<std::hex<<(0x1fc00000u+a)<<" OP "<<w<<"\n";}std::ofstream dump("ram-v53.bin",std::ios::binary);dump.write(reinterpret_cast<const char*>(ram.data()),ram.size());for(unsigned a=0x7000;a<0x70c0;a+=4){uint32_t w=0;for(unsigned j=0;j<4;j++)w|=uint32_t(ram[a+j])<<(8*j);std::cout<<"ROUTINE "<<std::hex<<a<<" OP "<<w<<"\n";}if(rom.size()>=0x4380){std::cout<<"REFERENCE bytes ";for(unsigned a=0x433c;a<0x4346;a++)std::cout<<std::hex<<unsigned(rom[a])<<" ";std::cout<<" ASCII ";for(unsigned a=0x433c;a<0x4346;a++)std::cout<<char(rom[a]>=32&&rom[a]<127?rom[a]:46);std::cout<<"\n";for(unsigned a=0x21c0;a<0x22c0;a+=4){uint32_t w=0;for(unsigned j=0;j<4;j++)w|=uint32_t(rom[a+j])<<(8*j);std::cout<<"CALLER "<<std::hex<<(0xbfc00000u+a)<<" OP "<<w<<"\n";}}uint64_t start=count>16?count-16:0;for(uint64_t i=start;i<count;i++)std::cout<<"TAIL "<<std::dec<<i<<" PC "<<std::hex<<pcs[i%16]<<" OP "<<ops[i%16]<<"\n";}} report{step,pc,tracePC,traceOP,traced,regs,ram,shared,rom,nopWrites,loopVisits};
  unsigned pending=0;uint32_t pendingValue=0;
  auto read=[&](uint32_t a,unsigned n)->uint32_t{if(a==0xfffe0130&&n==4)return cacheControl;
  a&=0x1fffffff;
@@ -406,8 +407,8 @@ void boot(const Bytes& rom,const Bytes& data,bool probe,bool live,uint64_t budge
  for(step=0;step<budget;step++){
  if(live&&(step%16384==0)&&!window.pump()){std::cout<<"Window closed\\n";return;}
  gpu.videoStep=step;uint64_t previousFrame=clock.frames;clock.tick(step,irqStatus);
- if(live&&clock.frames!=previousFrame){auto t=std::chrono::steady_clock::now();gpu.sync();window.present(gpu);displayNs+=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-t).count();}
- if(captures&&clock.frames!=previousFrame&&clock.frames%180==0){gpu.sync();gpu.displayDump("display-v52-frame-"+std::to_string(clock.frames)+".bmp");}
+ if(live&&clock.frames!=previousFrame){auto t=std::chrono::steady_clock::now();window.present(gpu);displayNs+=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-t).count();}
+ if(captures&&clock.frames!=previousFrame&&clock.frames%180==0){gpu.sync();gpu.displayDump("display-v53-frame-"+std::to_string(clock.frames)+".bmp");}
  if(irqPending(cop0,irqStatus,irqMask)&&!delaySlot){
  if(pending){regs[pending]=pendingValue;pending=0;}regs[0]=0;
  uint32_t interrupted=pc;pc=enterException(cop0,pc,false,0);next=pc+4;delaySlot=false;++exceptions;
