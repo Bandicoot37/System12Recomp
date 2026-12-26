@@ -37,30 +37,7 @@ static uint32_t dmaWord(const Bytes& b,unsigned o){uint32_t v=0;for(unsigned i=0
 static void dmaPut(Bytes& b,unsigned o,uint32_t v){for(unsigned i=0;i<4;i++)b[o+i]=uint8_t(v>>(8*i));}
 static uint32_t dicrRecalc(uint32_t d){d&=0x7fffffffu;if((d&0x8000u)||((d&0x800000u)&&((d>>16)&(d>>24)&127)))d|=0x80000000u;return d;}
 static uint32_t dicrWrite(uint32_t old,uint32_t value,uint32_t mask){uint32_t control=0x00ff803fu&mask;return dicrRecalc(((old&0x7f000000u)&~(value&mask))|((old&0x00ff803fu&~control)|(value&control)));}
-#ifdef _WIN32
-class LiveWindow {
- HWND hwnd=nullptr; std::vector<uint32_t> pixels; unsigned w=0,h=0; bool closed=false;
- static LRESULT CALLBACK proc(HWND win,UINT msg,WPARAM wp,LPARAM lp){
-  if(msg==WM_NCCREATE){auto cs=reinterpret_cast<CREATESTRUCTW*>(lp);SetWindowLongPtrW(win,GWLP_USERDATA,reinterpret_cast<LONG_PTR>(cs->lpCreateParams));}
-  auto self=reinterpret_cast<LiveWindow*>(GetWindowLongPtrW(win,GWLP_USERDATA));
-  if(self){if(msg==WM_CLOSE||(msg==WM_KEYDOWN&&wp==VK_ESCAPE)){self->closed=true;DestroyWindow(win);return 0;}
-   if(msg==WM_DESTROY){self->hwnd=nullptr;self->closed=true;return 0;}
-   if(msg==WM_PAINT){PAINTSTRUCT ps;HDC dc=BeginPaint(win,&ps);RECT rc;GetClientRect(win,&rc);FillRect(dc,&rc,static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
-    if(self->w&&self->h){int cw=rc.right,ch=rc.bottom,dw=cw,dh=cw*3/4;if(dh>ch){dh=ch;dw=ch*4/3;}BITMAPINFO bi{};bi.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);bi.bmiHeader.biWidth=self->w;bi.bmiHeader.biHeight=-int(self->h);bi.bmiHeader.biPlanes=1;bi.bmiHeader.biBitCount=32;bi.bmiHeader.biCompression=BI_RGB;SetStretchBltMode(dc,COLORONCOLOR);StretchDIBits(dc,(cw-dw)/2,(ch-dh)/2,dw,dh,0,0,self->w,self->h,self->pixels.data(),&bi,DIB_RGB_COLORS,SRCCOPY);}
-    EndPaint(win,&ps);return 0;}}
-  return DefWindowProcW(win,msg,wp,lp);
- }
-public:
- explicit LiveWindow(bool enabled){if(!enabled)return;WNDCLASSW wc{};wc.lpfnWndProc=proc;wc.hInstance=GetModuleHandleW(nullptr);wc.lpszClassName=L"System12Live";wc.hCursor=LoadCursorW(nullptr,IDC_ARROW);RegisterClassW(&wc);RECT rc{0,0,800,600};AdjustWindowRect(&rc,WS_OVERLAPPEDWINDOW,FALSE);hwnd=CreateWindowExW(0,wc.lpszClassName,L"Ghoul Panic - System12Recomp V0.46",WS_OVERLAPPEDWINDOW|WS_VISIBLE,CW_USEDEFAULT,CW_USEDEFAULT,rc.right-rc.left,rc.bottom-rc.top,nullptr,nullptr,wc.hInstance,this);if(!hwnd)throw std::runtime_error("Cannot create Windows display");}
- ~LiveWindow(){if(hwnd)DestroyWindow(hwnd);}
- bool pump(){MSG msg;while(PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)){TranslateMessage(&msg);DispatchMessageW(&msg);}return !closed;}
- void present(const GPU& g){if(!hwnd)return;unsigned div=(g.mode&0x40)?7:((g.mode&3)==0?10:(g.mode&3)==1?8:(g.mode&3)==2?5:4);unsigned hs=g.horizontal&4095,he=(g.horizontal>>12)&4095,vs=g.vertical&1023,ve=(g.vertical>>10)&1023;w=he>hs?std::min(640u,(he-hs)/div):256u;h=ve>vs?std::min(512u,(ve-vs)*((g.mode&0x24)==0x24?2:1)):240u;pixels.resize(w*h);unsigned bx=g.origin&1023,by=(g.origin>>10)&511;
- for(unsigned y=0;y<h;y++){unsigned row=((by+y)&511)*1024;for(unsigned x=0;x<w;x++){uint32_t rgb=0;if(!(g.status&0x800000)){if(g.mode&16){auto byte=[&](unsigned b){b&=2047;return unsigned(g.vram[row+b/2]>>((b&1)*8))&255;};unsigned b=bx*2+x*3;rgb=(byte(b)<<16)|(byte(b+1)<<8)|byte(b+2);}else{uint16_t p=g.vram[row+((bx+x)&1023)];auto expand=[](unsigned a){return (a<<3)|(a>>2);};rgb=(expand(p&31)<<16)|(expand((p>>5)&31)<<8)|expand((p>>10)&31);}}pixels[y*w+x]=rgb;}}
- InvalidateRect(hwnd,nullptr,FALSE);UpdateWindow(hwnd);}
-};
-#else
-class LiveWindow {public:explicit LiveWindow(bool enabled){if(enabled)throw std::runtime_error("Live window requires Windows");}bool pump(){return true;}void present(const GPU&){}};
-#endif
+
 
 static void dmaFinish(Bytes& dma,unsigned ch,uint32_t chcr);
 static bool dicrTest(){uint32_t d=dicrRecalc(0x84840000u);if(d!=0x84840000u)return false;if(dicrWrite(d,0x04840000u,0xffffffffu)!=0x00840000u)return false;if(dicrWrite(d,0,0xff000000u)!=d)return false;if(dicrWrite(d,0x04000000u,0xff000000u)!=0x00840000u)return false;return dicrWrite(0,0x8000,0xffff)==0x80008000u;}
@@ -257,6 +234,32 @@ struct GPU {
  }
  bool exportOnExit=true;~GPU(){if(exportOnExit){dump();displayDump("display-v46.bmp");}}
 };
+
+#ifdef _WIN32
+class LiveWindow {
+ HWND hwnd=nullptr; std::vector<uint32_t> pixels; unsigned w=0,h=0; bool closed=false;
+ static LRESULT CALLBACK proc(HWND win,UINT msg,WPARAM wp,LPARAM lp){
+  if(msg==WM_NCCREATE){auto cs=reinterpret_cast<CREATESTRUCTW*>(lp);SetWindowLongPtrW(win,GWLP_USERDATA,reinterpret_cast<LONG_PTR>(cs->lpCreateParams));}
+  auto self=reinterpret_cast<LiveWindow*>(GetWindowLongPtrW(win,GWLP_USERDATA));
+  if(self){if(msg==WM_CLOSE||(msg==WM_KEYDOWN&&wp==VK_ESCAPE)){self->closed=true;DestroyWindow(win);return 0;}
+   if(msg==WM_DESTROY){self->hwnd=nullptr;self->closed=true;return 0;}
+   if(msg==WM_PAINT){PAINTSTRUCT ps;HDC dc=BeginPaint(win,&ps);RECT rc;GetClientRect(win,&rc);FillRect(dc,&rc,static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
+    if(self->w&&self->h){int cw=rc.right,ch=rc.bottom,dw=cw,dh=cw*3/4;if(dh>ch){dh=ch;dw=ch*4/3;}BITMAPINFO bi{};bi.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);bi.bmiHeader.biWidth=self->w;bi.bmiHeader.biHeight=-int(self->h);bi.bmiHeader.biPlanes=1;bi.bmiHeader.biBitCount=32;bi.bmiHeader.biCompression=BI_RGB;SetStretchBltMode(dc,COLORONCOLOR);StretchDIBits(dc,(cw-dw)/2,(ch-dh)/2,dw,dh,0,0,self->w,self->h,self->pixels.data(),&bi,DIB_RGB_COLORS,SRCCOPY);}
+    EndPaint(win,&ps);return 0;}}
+  return DefWindowProcW(win,msg,wp,lp);
+ }
+public:
+ explicit LiveWindow(bool enabled){if(!enabled)return;WNDCLASSW wc{};wc.lpfnWndProc=proc;wc.hInstance=GetModuleHandleW(nullptr);wc.lpszClassName=L"System12Live";wc.hCursor=LoadCursorW(nullptr,MAKEINTRESOURCEW(32512));RegisterClassW(&wc);RECT rc{0,0,800,600};AdjustWindowRect(&rc,WS_OVERLAPPEDWINDOW,FALSE);hwnd=CreateWindowExW(0,wc.lpszClassName,L"Ghoul Panic - System12Recomp V0.46",WS_OVERLAPPEDWINDOW|WS_VISIBLE,CW_USEDEFAULT,CW_USEDEFAULT,rc.right-rc.left,rc.bottom-rc.top,nullptr,nullptr,wc.hInstance,this);if(!hwnd)throw std::runtime_error("Cannot create Windows display");}
+ ~LiveWindow(){if(hwnd)DestroyWindow(hwnd);}
+ bool pump(){MSG msg;while(PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)){TranslateMessage(&msg);DispatchMessageW(&msg);}return !closed;}
+ void present(const GPU& g){if(!hwnd)return;unsigned div=(g.mode&0x40)?7:((g.mode&3)==0?10:(g.mode&3)==1?8:(g.mode&3)==2?5:4);unsigned hs=g.horizontal&4095,he=(g.horizontal>>12)&4095,vs=g.vertical&1023,ve=(g.vertical>>10)&1023;w=he>hs?std::min(640u,(he-hs)/div):256u;h=ve>vs?std::min(512u,(ve-vs)*((g.mode&0x24)==0x24?2:1)):240u;pixels.resize(w*h);unsigned bx=g.origin&1023,by=(g.origin>>10)&511;
+ for(unsigned y=0;y<h;y++){unsigned row=((by+y)&511)*1024;for(unsigned x=0;x<w;x++){uint32_t rgb=0;if(!(g.status&0x800000)){if(g.mode&16){auto byte=[&](unsigned b){b&=2047;return unsigned(g.vram[row+b/2]>>((b&1)*8))&255;};unsigned b=bx*2+x*3;rgb=(byte(b)<<16)|(byte(b+1)<<8)|byte(b+2);}else{uint16_t p=g.vram[row+((bx+x)&1023)];auto expand=[](unsigned a){return (a<<3)|(a>>2);};rgb=(expand(p&31)<<16)|(expand((p>>5)&31)<<8)|expand((p>>10)&31);}}pixels[y*w+x]=rgb;}}
+ InvalidateRect(hwnd,nullptr,FALSE);UpdateWindow(hwnd);}
+};
+#else
+class LiveWindow {public:explicit LiveWindow(bool enabled){if(enabled)throw std::runtime_error("Live window requires Windows");}bool pump(){return true;}void present(const GPU&){}};
+#endif
+
 
 static void dmaFinish(Bytes& dma,unsigned ch,uint32_t chcr){dmaPut(dma,ch*16+8,chcr&~0x11000000u);uint32_t d=dmaWord(dma,0x74);if(d&(1u<<(16+ch)))d|=1u<<(24+ch);dmaPut(dma,0x74,dicrRecalc(d));}
 static bool otcDma(Bytes& ram,Bytes& dma,uint32_t chcr){uint32_t a=dmaWord(dma,0x60)&0xffffffu,count=dmaWord(dma,0x64)&65535u;if(!count)count=65536;if((chcr&0x603u)!=2u||(a&3)||uint64_t(a)+4>ram.size()||uint64_t(count-1)*4>a)return false;for(uint32_t i=0;i<count;i++){dmaPut(ram,a,i+1==count?0xffffffu:(a-4)&0xffffffu);a=(a-4)&0xffffffu;}dmaPut(dma,0x60,a);dmaPut(dma,0x64,0);dmaFinish(dma,6,chcr);static uint64_t transfers=0;if(++transfers<=32||transfers%256==0)std::cout<<"OTC DMA6 complete entries="<<std::dec<<count<<"\n";return true;}
