@@ -9,6 +9,14 @@
 #include <iomanip>
 #include <sstream>
 using Bytes=std::vector<uint8_t>;
+struct GunIO {
+ uint16_t latch=0xffff, axes[4]={0,0,0,0}; uint64_t strobes=0;
+ bool recoil(unsigned p) const{return !(latch&(1u<<(1-p)));}
+ bool lamp(unsigned p) const{return !(latch&(1u<<(3-p)));}
+ uint16_t read(unsigned off) const {uint16_t v=axes[off>>2];return (v&3)==3?uint16_t(v+1):v;}
+ void write(unsigned off,uint16_t v){if(off==0){latch=v;std::cout<<"GUN outputs P1_CtmRecoil="<<recoil(0)<<" P2_CtmRecoil="<<recoil(1)<<" P1_StartLamp="<<lamp(0)<<" P2_StartLamp="<<lamp(1)<<"\n";}else ++strobes;}
+};
+static bool gunTest(){GunIO g;g.write(0,0x1d);if(!g.recoil(0)||g.recoil(1)||g.lamp(0)||g.lamp(1))return false;g.write(0,0x16);if(g.recoil(0)||!g.recoil(1)||!g.lamp(0)||g.lamp(1))return false;g.write(2,0);g.axes[2]=0x123;return g.strobes==1&&g.read(8)==0x124&&g.read(10)==0x124;}
 struct MDEC {
  uint32_t control=0,command=0,remaining=0,pos=0;
  uint8_t quant[128]={},scale[128]={};
@@ -93,7 +101,7 @@ struct GPU {
  packet.clear();needed=0;
  }
  void dump() const {
- std::ofstream f("vram-v28.bmp",std::ios::binary);if(!f)return;
+ std::ofstream f("vram-v29.bmp",std::ios::binary);if(!f)return;
  auto put=[&](uint32_t v,unsigned n){for(unsigned i=0;i<n;i++)f.put(char(v>>(8*i)));};
  f.write("BM",2);put(54+1024*512*3,4);put(0,4);put(54,4);put(40,4);put(1024,4);put(512,4);put(1,2);put(24,2);put(0,4);put(1024*512*3,4);for(int i=0;i<4;i++)put(0,4);
  for(int j=511;j>=0;j--)for(unsigned i=0;i<1024;i++){uint16_t p=vram[j*1024+i];for(int s=10;s>=0;s-=5){unsigned a=(p>>s)&31;f.put(char((a<<3)|(a>>2)));}}
@@ -105,17 +113,18 @@ struct GPU {
 static bool gpuTest(){GPU g;g.exportOnExit=false;g.gp1(0);g.gp1(0x10000007);if(g.readback!=2)return false;g.gp0(0xe2012345);g.gp1(0x10000002);if(g.readback!=0x12345)return false;g.gp0(0xe3001403);g.gp1(0x10000003);if(g.readback!=0x1403)return false;g.gp0(0xe407ffff);g.gp1(0x10000004);if(g.readback!=0x7ffff)return false;g.gp0(0xe53fffff);g.gp1(0x10000005);if(g.readback!=0x3fffff)return false;g.gp1(0x04000002);if((g.stat()&0x62000000u)!=0x42000000u)return false;g.gp1(0);return g.readback==0&&g.textureWindow==0;}
 // Diagnostic interpreter, not a native recompiler. Stop on unknown hardware.
 void boot(const Bytes& rom,bool probe){
- std::cout<<"System12Recomp V0.28 diagnostic; ROM writes ignored; 4 MiB RAM; experimental unmapped probe reads; peripheral configuration shadows only\n";
- GPU gpu;
+ std::cout<<"System12Recomp V0.29 diagnostic; ROM writes ignored; 4 MiB RAM; experimental unmapped probe reads; peripheral configuration shadows only\n";
+ GPU gpu;GunIO guns;
  uint32_t regs[32]={},pc=0xbfc00000,next=pc+4;bool delaySlot=false;uint64_t exceptions=0;
  Bytes ram(4*1024*1024),scratch(1024),memctl(36),ramcfg(4),spu(512),dma(128),timers(48),exp2(20),shared(0x10000),eeprom(0x1000,0xff); uint32_t bankSelect=0,dmaOffset=0; uint32_t irqMask=0,irqStatus=0; MDEC mdec;GTE gte;uint64_t gteTransfers=0;uint32_t cop0[32]={};cop0[12]=0x00400000;
  uint32_t hi=0,lo=0,cacheControl=0; Bytes isolatedCache(4096);
  uint64_t step=0;uint32_t tracePC[16]={},traceOP[16]={};uint64_t traced=0;uint64_t nopWrites=0,loopVisits=0;
- struct Report{uint64_t& step;uint32_t& pc;uint32_t* pcs;uint32_t* ops;uint64_t& count;uint32_t* regs;Bytes& ram;Bytes& shared;const Bytes& rom;uint64_t& nopWrites;uint64_t& loopVisits;~Report(){std::cout<<"SYSTEM12 nop writes total="<<std::dec<<nopWrites<<" startup loop visits="<<loopVisits<<"\n";std::cout<<"STOP context step="<<std::dec<<step<<" nextPC="<<std::hex<<pc<<"\n";for(unsigned i=0;i<32;i++)std::cout<<"REG r"<<std::dec<<i<<"="<<std::hex<<regs[i]<<"\n";std::ofstream sh("shared-v28.bin",std::ios::binary);sh.write(reinterpret_cast<const char*>(shared.data()),shared.size());for(unsigned a=0x20700;a<0x20d00;a+=4){uint32_t w=0;for(unsigned j=0;j<4;j++)w|=uint32_t(rom[a+j])<<(8*j);std::cout<<"TESTROM "<<std::hex<<(0x1fc00000u+a)<<" OP "<<w<<"\n";}std::ofstream dump("ram-v28.bin",std::ios::binary);dump.write(reinterpret_cast<const char*>(ram.data()),ram.size());for(unsigned a=0x7000;a<0x70c0;a+=4){uint32_t w=0;for(unsigned j=0;j<4;j++)w|=uint32_t(ram[a+j])<<(8*j);std::cout<<"ROUTINE "<<std::hex<<a<<" OP "<<w<<"\n";}if(rom.size()>=0x4380){std::cout<<"REFERENCE bytes ";for(unsigned a=0x433c;a<0x4346;a++)std::cout<<std::hex<<unsigned(rom[a])<<" ";std::cout<<" ASCII ";for(unsigned a=0x433c;a<0x4346;a++)std::cout<<char(rom[a]>=32&&rom[a]<127?rom[a]:46);std::cout<<"\n";for(unsigned a=0x21c0;a<0x22c0;a+=4){uint32_t w=0;for(unsigned j=0;j<4;j++)w|=uint32_t(rom[a+j])<<(8*j);std::cout<<"CALLER "<<std::hex<<(0xbfc00000u+a)<<" OP "<<w<<"\n";}}uint64_t start=count>16?count-16:0;for(uint64_t i=start;i<count;i++)std::cout<<"TAIL "<<std::dec<<i<<" PC "<<std::hex<<pcs[i%16]<<" OP "<<ops[i%16]<<"\n";}} report{step,pc,tracePC,traceOP,traced,regs,ram,shared,rom,nopWrites,loopVisits};
+ struct Report{uint64_t& step;uint32_t& pc;uint32_t* pcs;uint32_t* ops;uint64_t& count;uint32_t* regs;Bytes& ram;Bytes& shared;const Bytes& rom;uint64_t& nopWrites;uint64_t& loopVisits;~Report(){std::cout<<"SYSTEM12 nop writes total="<<std::dec<<nopWrites<<" startup loop visits="<<loopVisits<<"\n";std::cout<<"STOP context step="<<std::dec<<step<<" nextPC="<<std::hex<<pc<<"\n";for(unsigned i=0;i<32;i++)std::cout<<"REG r"<<std::dec<<i<<"="<<std::hex<<regs[i]<<"\n";std::ofstream sh("shared-v29.bin",std::ios::binary);sh.write(reinterpret_cast<const char*>(shared.data()),shared.size());for(unsigned a=0x20700;a<0x20d00;a+=4){uint32_t w=0;for(unsigned j=0;j<4;j++)w|=uint32_t(rom[a+j])<<(8*j);std::cout<<"TESTROM "<<std::hex<<(0x1fc00000u+a)<<" OP "<<w<<"\n";}std::ofstream dump("ram-v29.bin",std::ios::binary);dump.write(reinterpret_cast<const char*>(ram.data()),ram.size());for(unsigned a=0x7000;a<0x70c0;a+=4){uint32_t w=0;for(unsigned j=0;j<4;j++)w|=uint32_t(ram[a+j])<<(8*j);std::cout<<"ROUTINE "<<std::hex<<a<<" OP "<<w<<"\n";}if(rom.size()>=0x4380){std::cout<<"REFERENCE bytes ";for(unsigned a=0x433c;a<0x4346;a++)std::cout<<std::hex<<unsigned(rom[a])<<" ";std::cout<<" ASCII ";for(unsigned a=0x433c;a<0x4346;a++)std::cout<<char(rom[a]>=32&&rom[a]<127?rom[a]:46);std::cout<<"\n";for(unsigned a=0x21c0;a<0x22c0;a+=4){uint32_t w=0;for(unsigned j=0;j<4;j++)w|=uint32_t(rom[a+j])<<(8*j);std::cout<<"CALLER "<<std::hex<<(0xbfc00000u+a)<<" OP "<<w<<"\n";}}uint64_t start=count>16?count-16:0;for(uint64_t i=start;i<count;i++)std::cout<<"TAIL "<<std::dec<<i<<" PC "<<std::hex<<pcs[i%16]<<" OP "<<ops[i%16]<<"\n";}} report{step,pc,tracePC,traceOP,traced,regs,ram,shared,rom,nopWrites,loopVisits};
  unsigned pending=0;uint32_t pendingValue=0;
  auto read=[&](uint32_t a,unsigned n)->uint32_t{if(a==0xfffe0130&&n==4)return cacheControl;
  a&=0x1fffffff;
  if(a>=0x1f080000&&a<0x1f084000)return sharedRead(shared,a-0x1f080000,n);
+ if(n==2&&!(a&1)&&(a&~0x800000u)>=0x1f780000u&&(a&~0x800000u)<0x1f780010u)return guns.read((a&~0x800000u)-0x1f780000u);
  if(n==4&&a==0x1f801824)return mdec.status();
  if(n==4&&a==0x1f801820)throw std::runtime_error("MDEC data read not implemented");
  if(n==4&&a==0x1f801814)return gpu.stat();if(n==4&&a==0x1f801810)return gpu.readback;
@@ -212,6 +221,7 @@ void boot(const Bytes& rom,bool probe){
  if(op==42){for(unsigned i=0;i<=k;i++)ram[a+i]=uint8_t(rt>>(8*(3-k+i)));}
  else{for(unsigned i=k;i<4;i++)ram[a+i]=uint8_t(rt>>(8*(i-k)));}break;}
  case 40:case 41:case 43:{uint32_t va=rs+si,a=va&0x1fffffff;unsigned n=op==43?4:(op==41?2:1);
+ if(n==2&&!(a&1)&&(a&~0x800000u)>=0x1f788000u&&(a&~0x800000u)<0x1f788004u){guns.write((a&~0x800000u)-0x1f788000u,uint16_t(rt));break;}
  if(n==4&&a==0x1f801824){mdec.writeControl(rt);std::cout<<"MDEC control "<<std::hex<<rt<<" status "<<mdec.status()<<" PC "<<p<<"\n";break;}
  if(n==4&&a==0x1f801820){if(!mdec.input(rt)){std::cout<<"STOP MDEC command "<<std::hex<<rt<<" PC "<<p<<"\n";return;}std::cout<<"MDEC input "<<std::hex<<rt<<" remaining "<<mdec.remaining<<"\n";break;}
  if(n==4&&a==0x1f801814){gpu.gp1(rt);break;}if(n==4&&a==0x1f801810){gpu.gp0(rt);break;}
@@ -244,7 +254,7 @@ void boot(const Bytes& rom,bool probe){
 }
 
 int main(int argc,char**argv){try{
-if(argc==2 && std::string(argv[1])=="--selftest"){auto b=merge({0x78,0x34},{0x56,0x12});if(!gpuTest()||!mdecTest()||!gteTest()||!exceptionTest()||!sharedTest()||word(b,0)!=0x12345678||crc({'1','2','3','4','5','6','7','8','9'})!=0xcbf43926)return 1;std::cout<<"PASS\n";return 0;}
+if(argc==2 && std::string(argv[1])=="--selftest"){auto b=merge({0x78,0x34},{0x56,0x12});if(!gunTest()||!gpuTest()||!mdecTest()||!gteTest()||!exceptionTest()||!sharedTest()||word(b,0)!=0x12345678||crc({'1','2','3','4','5','6','7','8','9'})!=0xcbf43926)return 1;std::cout<<"PASS\n";return 0;}
 if(argc!=2&&!(argc==3&&std::string(argv[2])=="--probe-stress-exit")){std::cerr<<"Usage: System12Recomp <extracted ROM directory>\n";return 2;}
 std::filesystem::path p=argv[1];auto a=load(p/"ob2vera.2e"),b=load(p/"ob2vera.2j");
 if(a.size()!=2097152||b.size()!=2097152||crc(a)!=0x77162ae0||crc(b)!=0x628f0830)throw std::runtime_error("Unexpected program ROM revision");
