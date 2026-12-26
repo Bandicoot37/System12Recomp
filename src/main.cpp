@@ -386,9 +386,10 @@ void boot(const Bytes& rom,const Bytes& data,bool probe,bool live,uint64_t budge
  uint64_t step=0;uint32_t tracePC[16]={},traceOP[16]={};uint64_t traced=0;uint64_t nopWrites=0,loopVisits=0;
  struct Report{uint64_t& step;uint32_t& pc;uint32_t* pcs;uint32_t* ops;uint64_t& count;uint32_t* regs;Bytes& ram;Bytes& shared;const Bytes& rom;uint64_t& nopWrites;uint64_t& loopVisits;~Report(){std::cout<<"SYSTEM12 nop writes total="<<std::dec<<nopWrites<<" startup loop visits="<<loopVisits<<"\n";std::cout<<"STOP context step="<<std::dec<<step<<" nextPC="<<std::hex<<pc<<"\n";for(unsigned i=0;i<32;i++)std::cout<<"REG r"<<std::dec<<i<<"="<<std::hex<<regs[i]<<"\n";std::ofstream sh("shared-v58.bin",std::ios::binary);sh.write(reinterpret_cast<const char*>(shared.data()),shared.size());for(unsigned a=0x20700;a<0x20d00;a+=4){uint32_t w=0;for(unsigned j=0;j<4;j++)w|=uint32_t(rom[a+j])<<(8*j);std::cout<<"TESTROM "<<std::hex<<(0x1fc00000u+a)<<" OP "<<w<<"\n";}std::ofstream dump("ram-v58.bin",std::ios::binary);dump.write(reinterpret_cast<const char*>(ram.data()),ram.size());for(unsigned a=0x7000;a<0x70c0;a+=4){uint32_t w=0;for(unsigned j=0;j<4;j++)w|=uint32_t(ram[a+j])<<(8*j);std::cout<<"ROUTINE "<<std::hex<<a<<" OP "<<w<<"\n";}if(rom.size()>=0x4380){std::cout<<"REFERENCE bytes ";for(unsigned a=0x433c;a<0x4346;a++)std::cout<<std::hex<<unsigned(rom[a])<<" ";std::cout<<" ASCII ";for(unsigned a=0x433c;a<0x4346;a++)std::cout<<char(rom[a]>=32&&rom[a]<127?rom[a]:46);std::cout<<"\n";for(unsigned a=0x21c0;a<0x22c0;a+=4){uint32_t w=0;for(unsigned j=0;j<4;j++)w|=uint32_t(rom[a+j])<<(8*j);std::cout<<"CALLER "<<std::hex<<(0xbfc00000u+a)<<" OP "<<w<<"\n";}}uint64_t start=count>16?count-16:0;for(uint64_t i=start;i<count;i++)std::cout<<"TAIL "<<std::dec<<i<<" PC "<<std::hex<<pcs[i%16]<<" OP "<<ops[i%16]<<"\n";}} report{step,pc,tracePC,traceOP,traced,regs,ram,shared,rom,nopWrites,loopVisits};
  unsigned pending=0;uint32_t pendingValue=0;
+ uint32_t inputReadPC=pc;
  auto read=[&](uint32_t a,unsigned n)->uint32_t{if(a==0xfffe0130&&n==4)return cacheControl;
  a&=0x1fffffff;
- if(a>=0x1f080000&&a<0x1f084000){auto value=sharedRead(shared,a-0x1f080000,n);if(inputTrace&&mcu.phase==2){static uint64_t counts[0x4000]={};auto &count=counts[a-0x1f080000];if(++count<=4||(count%65536)==0)std::cout<<"INPUT shared read PC="<<std::hex<<p<<" offset="<<(a-0x1f080000)<<" size="<<std::dec<<n<<" value="<<std::hex<<value<<" count="<<std::dec<<count<<"\n";}return value;}
+ if(a>=0x1f080000&&a<0x1f084000){auto value=sharedRead(shared,a-0x1f080000,n);if(inputTrace&&mcu.phase==2){static uint64_t counts[0x4000]={};auto &count=counts[a-0x1f080000];if(++count<=4||(count%65536)==0)std::cout<<"INPUT shared read PC="<<std::hex<<inputReadPC<<" offset="<<(a-0x1f080000)<<" size="<<std::dec<<n<<" value="<<std::hex<<value<<" count="<<std::dec<<count<<"\n";}return value;}
  if(n==2&&!(a&1)&&(a&~0x800000u)>=0x1f780000u&&(a&~0x800000u)<0x1f780010u)return guns.read((a&~0x800000u)-0x1f780000u);
  if(n==4&&a==0x1f801824)return mdec.status();
  if(n==4&&a==0x1f801820)throw std::runtime_error("MDEC data read not implemented");
@@ -424,7 +425,7 @@ void boot(const Bytes& rom,const Bytes& data,bool probe,bool live,uint64_t budge
  uint32_t interrupted=pc;pc=enterException(cop0,pc,false,0);next=pc+4;delaySlot=false;++exceptions;
  if(++delivered<=64||delivered%256==0)std::cout<<"IRQ delivery "<<std::dec<<delivered<<" frame="<<clock.frames<<" PC="<<std::hex<<interrupted<<" I_STAT="<<irqStatus<<" I_MASK="<<irqMask<<" EPC="<<cop0[14]<<"\n";
  }
- uint32_t p=pc,phys=p&0x1fffffff;
+ uint32_t p=pc,phys=p&0x1fffffff;inputReadPC=p;
  if(mcu.tick(shared,p,regs,probe)<0){std::cout<<"STOP MCU polling PC "<<std::hex<<p<<"\n";return;}
  if(phys==0x1fc20a84)std::cout<<"STRESS entry ROM flag="<<std::hex<<read(0x1fc24000,2)<<" s1="<<regs[17]<<" s2="<<regs[18]<<"\n";
  if(phys==0x1fc209d0)std::cout<<"FINITE shared test completed errors="<<std::hex<<regs[18]<<" iterations="<<regs[17]<<"\n";
