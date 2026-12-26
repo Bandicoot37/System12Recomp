@@ -85,20 +85,43 @@ struct GPU {
  }}
 
  int left=0,top=0,right=1023,bottom=511,ox=0,oy=0;
- struct Vertex{int x,y,r,g,b;};
+ struct Vertex{int x,y,r,g,b,u=0,v=0;};
  static int sign11(unsigned v){return int(v&1023)-int(v&1024);}
  Vertex vertex(uint32_t xy,uint32_t rgb){return {sign11(xy)+ox,sign11(xy>>16)+oy,int(rgb&255),int((rgb>>8)&255),int((rgb>>16)&255)};}
  static int edge(Vertex a,Vertex b,int x,int y){return (b.x-a.x)*(y-a.y)-(b.y-a.y)*(x-a.x);}
- void triangle(Vertex a,Vertex b,Vertex c){
+ uint16_t texel(unsigned u,unsigned v,unsigned page,unsigned clut) const {
+ unsigned mx=(textureWindow&31)*8,my=((textureWindow>>5)&31)*8;
+ u=((u&~mx)|(((textureWindow>>10)&31)*8&mx))&255;v=((v&~my)|(((textureWindow>>15)&31)*8&my))&255;
+ unsigned bx=(page&15)*64,by=((page>>4)&1)*256,depth=(page>>7)&3;
+ auto get=[&](unsigned xx,unsigned yy){return vram[(yy&511)*1024+(xx&1023)];};
+ if(depth>=2)return get(bx+u,by+v);
+ unsigned index=depth==0?(get(bx+u/4,by+v)>>((u&3)*4))&15:(get(bx+u/2,by+v)>>((u&1)*8))&255;
+ return get((clut&63)*16+index,(clut>>6)&511);
+ }
+ void drawPixel(int xx,int yy,uint16_t color,bool semi,unsigned page){
+ if(xx<left||xx>right||yy<top||yy>bottom||xx<0||xx>=1024||yy<0||yy>=512)return;
+ uint16_t old=vram[yy*1024+xx];if((status&0x1000)&&(old&0x8000))return;
+ if(semi){unsigned out=color&0x8000;for(unsigned s=0;s<15;s+=5){int a=(old>>s)&31,b=(color>>s)&31,k=0;switch((page>>5)&3){case 0:k=(a>>1)+(b>>1);break;case 1:k=a+b;break;case 2:k=a-b;break;case 3:k=a+(b>>2);break;}out|=unsigned(std::max(0,std::min(31,k)))<<s;}color=uint16_t(out);}
+ pixel(xx,yy,color|((status&0x800)?0x8000:0));
+ }
+ void shade(int xx,int yy,int r,int g,int b,unsigned u,unsigned v,unsigned op,unsigned page,unsigned clut){
+ bool textured=op&4;uint16_t t=textured?texel(u,v,page,clut):0;if(textured&&!t)return;
+ auto ch=[&](int c,unsigned s){return textured?((op&1)?int((t>>s)&31):std::min(31,int((t>>s)&31)*c/128)):c>>3;};
+ uint16_t color=uint16_t(ch(r,0)|(ch(g,5)<<5)|(ch(b,10)<<10)|(t&0x8000));
+ drawPixel(xx,yy,color,(op&2)&&(!textured||(t&0x8000)),page);
+ }
+ void triangle(Vertex a,Vertex b,Vertex c,unsigned op=0,unsigned page=0,unsigned clut=0){
  int area=edge(a,b,c.x,c.y);if(!area)return;if(area<0){Vertex t=b;b=c;c=t;area=-area;}
  int xmin=std::max(left,std::min(a.x,std::min(b.x,c.x))),xmax=std::min(right,std::max(a.x,std::max(b.x,c.x)));
  int ymin=std::max(top,std::min(a.y,std::min(b.y,c.y))),ymax=std::min(bottom,std::max(a.y,std::max(b.y,c.y)));
  for(int yy=ymin;yy<=ymax;yy++)for(int xx=xmin;xx<=xmax;xx++){
  int u=edge(b,c,xx,yy),v=edge(c,a,xx,yy),z=edge(a,b,xx,yy);if(u<0||v<0||z<0)continue;
- auto mix=[&](int p,int q,int r){return int((int64_t(u)*p+int64_t(v)*q+int64_t(z)*r)/area)>>3;};
- pixel(xx,yy,uint16_t(mix(a.r,b.r,c.r)|(mix(a.g,b.g,c.g)<<5)|(mix(a.b,b.b,c.b)<<10)));
+ auto mix=[&](int p,int q,int r){return int((int64_t(u)*p+int64_t(v)*q+int64_t(z)*r)/area);};
+ shade(xx,yy,mix(a.r,b.r,c.r),mix(a.g,b.g,c.g),mix(a.b,b.b,c.b),mix(a.u,b.u,c.u),mix(a.v,b.v,c.v),op,page,clut);
  }}
- void polygon(unsigned op){++polygons;bool gouraud=op&16;unsigned count=(op&8)?4:3;Vertex p[4];for(unsigned i=0;i<count;i++)p[i]=vertex(packet[gouraud?2*i+1:i+1],packet[gouraud?2*i:0]);triangle(p[0],p[1],p[2]);if(count==4)triangle(p[1],p[2],p[3]);}
+ void polygon(unsigned op){++polygons;bool gouraud=op&16,tex=op&4;unsigned count=(op&8)?4:3,k=1,page=status&0x1ff,clut=0;Vertex p[4];uint32_t rgb=packet[0];for(unsigned i=0;i<count;i++){if(i&&gouraud)rgb=packet[k++];p[i]=vertex(packet[k++],rgb);if(tex){uint32_t uv=packet[k++];p[i].u=uv&255;p[i].v=(uv>>8)&255;if(i==0)clut=uv>>16;if(i==1)page=(uv>>16)&0x1ff;}}if(tex)status=(status&~0x1ffu)|page;triangle(p[0],p[1],p[2],op,page,clut);if(count==4)triangle(p[1],p[2],p[3],op,page,clut);}
+ void rectangle(unsigned op){bool tex=op&4;auto p=vertex(packet[1],packet[0]);unsigned uv=tex?packet[2]:0,sz=(op>>3)&3,ww=0,hh=0;if(!sz){unsigned wh=packet[tex?3:2];ww=wh&1023;hh=(wh>>16)&511;}else ww=hh=sz==1?1:sz==2?8:16;for(unsigned j=0;j<hh;j++)for(unsigned i=0;i<ww;i++)shade(p.x+int(i),p.y+int(j),p.r,p.g,p.b,(uv&255)+i,((uv>>8)&255)+j,op,status&0x1ff,uv>>16);}
+ void copyVram(){unsigned sx=packet[1]&1023,sy=(packet[1]>>16)&511,dx=packet[2]&1023,dy=(packet[2]>>16)&511,ww=((packet[3]-1)&1023)+1,hh=(((packet[3]>>16)-1)&511)+1;std::vector<uint16_t> temp;temp.reserve(ww*hh);for(unsigned j=0;j<hh;j++)for(unsigned i=0;i<ww;i++)temp.push_back(vram[((sy+j)&511)*1024+((sx+i)&1023)]);for(unsigned j=0;j<hh;j++)for(unsigned i=0;i<ww;i++){unsigned xx=(dx+i)&1023,yy=(dy+j)&511;if((status&0x1000)&&(vram[yy*1024+xx]&0x8000))continue;pixel(xx,yy,temp[j*ww+i]|((status&0x800)?0x8000:0));}std::cout<<"VRAM copy "<<std::dec<<ww<<"x"<<hh<<"\n";}
 
  void gp0(uint32_t v){
  if(total){for(unsigned i=0;i<2&&pos<total;i++,pos++)pixel(x+pos%w,y+pos/w,uint16_t(v>>(16*i)));if(pos==total){total=0;std::cout<<"GPU upload complete\n";}return;}
@@ -106,16 +129,16 @@ struct GPU {
  unsigned op=v>>24;std::cout<<"GP0 "<<std::hex<<v<<"\n";
  if(op==0||op==1)return;
  if(op>=0xe1&&op<=0xe6){if(op==0xe1)status=(status&~0x7ffu)|(v&0x7ff);if(op==0xe2)textureWindow=v&0xfffff;if(op==0xe3){left=v&1023;top=(v>>10)&511;}if(op==0xe4){right=v&1023;bottom=(v>>10)&511;}if(op==0xe5){ox=sign11(v);oy=sign11(v>>11);}if(op==0xe6)status=(status&~0x1800u)|((v&3)<<11);return;}
- if(op==2||op==0xa0)needed=3;else if(op>=0x20&&op<=0x3f&&!(op&6))needed=(op&16)?((op&8)?8:6):((op&8)?5:4);else throw std::runtime_error("unsupported GP0 command "+std::to_string(op));
+ if(op==2||op==0xa0)needed=3;else if(op>=0x80&&op<=0x9f)needed=4;else if(op>=0x20&&op<=0x3f){unsigned n=(op&8)?4:3;needed=1+n+((op&4)?n:0)+((op&16)?n-1:0);}else if(op>=0x60&&op<=0x7f)needed=2+((op&4)?1:0)+(((op>>3)&3)?0:1);else throw std::runtime_error("unsupported GP0 command "+std::to_string(op));
  }
  packet.push_back(v);if(packet.size()!=needed)return;
- unsigned op=packet[0]>>24;if(op>=0x20&&op<=0x3f){polygon(op);packet.clear();needed=0;return;}x=packet[1]&1023;y=(packet[1]>>16)&511;
+ unsigned op=packet[0]>>24;if(op>=0x80&&op<=0x9f){copyVram();packet.clear();needed=0;return;}if(op>=0x60&&op<=0x7f){rectangle(op);packet.clear();needed=0;return;}if(op>=0x20&&op<=0x3f){polygon(op);packet.clear();needed=0;return;}x=packet[1]&1023;y=(packet[1]>>16)&511;
  if(op==2){x&=~15u;w=((packet[2]&1023)+15)&~15u;h=(packet[2]>>16)&511;uint32_t rgb=packet[0];uint16_t color=uint16_t(((rgb>>3)&31)|((rgb>>6)&0x3e0)|((rgb>>9)&0x7c00));for(unsigned j=0;j<h;j++)for(unsigned i=0;i<w;i++)pixel(x+i,y+j,color);}
  else{w=((packet[2]-1)&1023)+1;h=(((packet[2]>>16)-1)&511)+1;pos=0;total=w*h;}
  packet.clear();needed=0;
  }
  void dump() const {
- std::ofstream f("vram-v35.bmp",std::ios::binary);if(!f)return;
+ std::ofstream f("vram-v36.bmp",std::ios::binary);if(!f)return;
  auto put=[&](uint32_t v,unsigned n){for(unsigned i=0;i<n;i++)f.put(char(v>>(8*i)));};
  f.write("BM",2);put(54+1024*512*3,4);put(0,4);put(54,4);put(40,4);put(1024,4);put(512,4);put(1,2);put(24,2);put(0,4);put(1024*512*3,4);for(int i=0;i<4;i++)put(0,4);
  for(int j=511;j>=0;j--)for(unsigned i=0;i<1024;i++){uint16_t p=vram[j*1024+i];for(int s=10;s>=0;s-=5){unsigned a=(p>>s)&31;f.put(char((a<<3)|(a>>2)));}}
@@ -137,18 +160,19 @@ static bool gpuDma(GPU& g,const Bytes& ram,Bytes& dma,uint32_t chcr){
  std::cout<<"GPU DMA2 complete words="<<std::dec<<count<<" upload remaining="<<(g.total?g.total-g.pos:0)<<"\n";return true;
 }
 static bool gpuDmaTest(){GPU g;g.exportOnExit=false;Bytes ram(64),dma(128);g.gp0(0xa0000000);g.gp0(0x00020003);g.gp0(0x00010004);dmaPut(ram,0,0x22221111);dmaPut(ram,4,0x44443333);dmaPut(dma,0x24,0x10002);dmaPut(dma,0x74,0x840000);if(!gpuDma(g,ram,dma,0x01000201))return false;return g.total==0&&g.vram[2051]==0x1111&&g.vram[2054]==0x4444&&dmaWord(dma,0x20)==8&&dmaWord(dma,0x24)==2&&dmaWord(dma,0x28)==0x201&&(dmaWord(dma,0x74)&0x84000000u)==0x84000000u;}
+static bool textureTest(){GPU g;g.exportOnExit=false;g.vram[0]=1;g.vram[1]=2;g.vram[2]=3;for(auto w:{0x80000000u,0u,1u,0x10003u})g.gp0(w);if(g.vram[1]!=1||g.vram[2]!=2||g.vram[3]!=3)return false;g.vram[64]=0x21;g.vram[1025]=0x1f;g.vram[1026]=0x3e0;if(g.texel(0,0,1,64)!=0x1f||g.texel(1,0,1,64)!=0x3e0)return false;g.vram[64]=0x0201;if(g.texel(1,0,0x81,64)!=0x3e0)return false;g.vram[64]=0x7c00;if(g.texel(0,0,0x101,0)!=0x7c00)return false;g.gp0(0xe1000101);for(auto w:{0x65000000u,0x000a000au,0u,0x00010001u})g.gp0(w);return g.vram[10250]==0x7c00;}
 static bool gpuTest(){GPU g;g.exportOnExit=false;g.gp1(0);g.gp1(0x10000007);if(g.readback!=2)return false;g.gp0(0xe2012345);g.gp1(0x10000002);if(g.readback!=0x12345)return false;g.gp0(0xe3001403);g.gp1(0x10000003);if(g.readback!=0x1403)return false;g.gp0(0xe407ffff);g.gp1(0x10000004);if(g.readback!=0x7ffff)return false;g.gp0(0xe53fffff);g.gp1(0x10000005);if(g.readback!=0x3fffff)return false;g.gp1(0x04000002);if((g.stat()&0x62000000u)!=0x42000000u)return false;g.gp1(0);return g.readback==0&&g.textureWindow==0;}
 // Diagnostic interpreter, not a native recompiler. Stop on unknown hardware.
 static uint32_t bankRead(const Bytes& data,uint32_t bank,uint32_t offset,unsigned n){uint64_t pos=uint64_t(bank)*0x200000+offset;if((n!=1&&n!=2&&n!=4)||(offset&(n-1))||uint64_t(offset)+n>0x200000||pos+n>data.size())throw std::runtime_error("Invalid banked ROM access");uint32_t v=0;for(unsigned i=0;i<n;i++)v|=uint32_t(data[pos+i])<<(8*i);return v;}
 static bool bankTest(){Bytes b(0x800000);b[0]=1;b[0x200000]=2;b[0x600000]=3;b[0x600001]=4;try{if(bankRead(b,0,0,1)!=1||bankRead(b,1,0,1)!=2||bankRead(b,3,0,2)!=0x403)return false;bankRead(b,4,0,1);return false;}catch(const std::runtime_error&){return true;}}
 void boot(const Bytes& rom,const Bytes& data,bool probe){
- std::cout<<"System12Recomp V0.35 diagnostic; ROM writes ignored; 4 MiB RAM; experimental unmapped probe reads; peripheral configuration shadows only\n";
+ std::cout<<"System12Recomp V0.36 diagnostic; ROM writes ignored; 4 MiB RAM; experimental unmapped probe reads; peripheral configuration shadows only\n";
  GPU gpu;GunIO guns;McuProbe mcu;
  uint32_t regs[32]={},pc=0xbfc00000,next=pc+4;bool delaySlot=false;uint64_t exceptions=0;
  Bytes ram(4*1024*1024),scratch(1024),memctl(36),ramcfg(4),spu(512),dma(128),timers(48),exp2(20),shared(0x10000),eeprom(0x1000,0xff); uint32_t bankSelect=0,dmaOffset=0; uint32_t irqMask=0,irqStatus=0; MDEC mdec;GTE gte;uint64_t gteTransfers=0;uint32_t cop0[32]={};cop0[12]=0x00400000;
  uint32_t hi=0,lo=0,cacheControl=0; Bytes isolatedCache(4096);
  uint64_t step=0;uint32_t tracePC[16]={},traceOP[16]={};uint64_t traced=0;uint64_t nopWrites=0,loopVisits=0;
- struct Report{uint64_t& step;uint32_t& pc;uint32_t* pcs;uint32_t* ops;uint64_t& count;uint32_t* regs;Bytes& ram;Bytes& shared;const Bytes& rom;uint64_t& nopWrites;uint64_t& loopVisits;~Report(){std::cout<<"SYSTEM12 nop writes total="<<std::dec<<nopWrites<<" startup loop visits="<<loopVisits<<"\n";std::cout<<"STOP context step="<<std::dec<<step<<" nextPC="<<std::hex<<pc<<"\n";for(unsigned i=0;i<32;i++)std::cout<<"REG r"<<std::dec<<i<<"="<<std::hex<<regs[i]<<"\n";std::ofstream sh("shared-v35.bin",std::ios::binary);sh.write(reinterpret_cast<const char*>(shared.data()),shared.size());for(unsigned a=0x20700;a<0x20d00;a+=4){uint32_t w=0;for(unsigned j=0;j<4;j++)w|=uint32_t(rom[a+j])<<(8*j);std::cout<<"TESTROM "<<std::hex<<(0x1fc00000u+a)<<" OP "<<w<<"\n";}std::ofstream dump("ram-v35.bin",std::ios::binary);dump.write(reinterpret_cast<const char*>(ram.data()),ram.size());for(unsigned a=0x7000;a<0x70c0;a+=4){uint32_t w=0;for(unsigned j=0;j<4;j++)w|=uint32_t(ram[a+j])<<(8*j);std::cout<<"ROUTINE "<<std::hex<<a<<" OP "<<w<<"\n";}if(rom.size()>=0x4380){std::cout<<"REFERENCE bytes ";for(unsigned a=0x433c;a<0x4346;a++)std::cout<<std::hex<<unsigned(rom[a])<<" ";std::cout<<" ASCII ";for(unsigned a=0x433c;a<0x4346;a++)std::cout<<char(rom[a]>=32&&rom[a]<127?rom[a]:46);std::cout<<"\n";for(unsigned a=0x21c0;a<0x22c0;a+=4){uint32_t w=0;for(unsigned j=0;j<4;j++)w|=uint32_t(rom[a+j])<<(8*j);std::cout<<"CALLER "<<std::hex<<(0xbfc00000u+a)<<" OP "<<w<<"\n";}}uint64_t start=count>16?count-16:0;for(uint64_t i=start;i<count;i++)std::cout<<"TAIL "<<std::dec<<i<<" PC "<<std::hex<<pcs[i%16]<<" OP "<<ops[i%16]<<"\n";}} report{step,pc,tracePC,traceOP,traced,regs,ram,shared,rom,nopWrites,loopVisits};
+ struct Report{uint64_t& step;uint32_t& pc;uint32_t* pcs;uint32_t* ops;uint64_t& count;uint32_t* regs;Bytes& ram;Bytes& shared;const Bytes& rom;uint64_t& nopWrites;uint64_t& loopVisits;~Report(){std::cout<<"SYSTEM12 nop writes total="<<std::dec<<nopWrites<<" startup loop visits="<<loopVisits<<"\n";std::cout<<"STOP context step="<<std::dec<<step<<" nextPC="<<std::hex<<pc<<"\n";for(unsigned i=0;i<32;i++)std::cout<<"REG r"<<std::dec<<i<<"="<<std::hex<<regs[i]<<"\n";std::ofstream sh("shared-v36.bin",std::ios::binary);sh.write(reinterpret_cast<const char*>(shared.data()),shared.size());for(unsigned a=0x20700;a<0x20d00;a+=4){uint32_t w=0;for(unsigned j=0;j<4;j++)w|=uint32_t(rom[a+j])<<(8*j);std::cout<<"TESTROM "<<std::hex<<(0x1fc00000u+a)<<" OP "<<w<<"\n";}std::ofstream dump("ram-v36.bin",std::ios::binary);dump.write(reinterpret_cast<const char*>(ram.data()),ram.size());for(unsigned a=0x7000;a<0x70c0;a+=4){uint32_t w=0;for(unsigned j=0;j<4;j++)w|=uint32_t(ram[a+j])<<(8*j);std::cout<<"ROUTINE "<<std::hex<<a<<" OP "<<w<<"\n";}if(rom.size()>=0x4380){std::cout<<"REFERENCE bytes ";for(unsigned a=0x433c;a<0x4346;a++)std::cout<<std::hex<<unsigned(rom[a])<<" ";std::cout<<" ASCII ";for(unsigned a=0x433c;a<0x4346;a++)std::cout<<char(rom[a]>=32&&rom[a]<127?rom[a]:46);std::cout<<"\n";for(unsigned a=0x21c0;a<0x22c0;a+=4){uint32_t w=0;for(unsigned j=0;j<4;j++)w|=uint32_t(rom[a+j])<<(8*j);std::cout<<"CALLER "<<std::hex<<(0xbfc00000u+a)<<" OP "<<w<<"\n";}}uint64_t start=count>16?count-16:0;for(uint64_t i=start;i<count;i++)std::cout<<"TAIL "<<std::dec<<i<<" PC "<<std::hex<<pcs[i%16]<<" OP "<<ops[i%16]<<"\n";}} report{step,pc,tracePC,traceOP,traced,regs,ram,shared,rom,nopWrites,loopVisits};
  unsigned pending=0;uint32_t pendingValue=0;
  auto read=[&](uint32_t a,unsigned n)->uint32_t{if(a==0xfffe0130&&n==4)return cacheControl;
  a&=0x1fffffff;
@@ -294,7 +318,7 @@ void boot(const Bytes& rom,const Bytes& data,bool probe){
 }
 
 int main(int argc,char**argv){try{
-if(argc==2 && std::string(argv[1])=="--selftest"){auto b=merge({0x78,0x34},{0x56,0x12});if(!irqTest()||!otcListTest()||!gpuDmaTest()||!bankTest()||!mcuTest()||!gunTest()||!gpuTest()||!mdecTest()||!gteTest()||!exceptionTest()||!sharedTest()||word(b,0)!=0x12345678||crc({'1','2','3','4','5','6','7','8','9'})!=0xcbf43926)return 1;std::cout<<"PASS\n";return 0;}
+if(argc==2 && std::string(argv[1])=="--selftest"){auto b=merge({0x78,0x34},{0x56,0x12});if(!textureTest()||!irqTest()||!otcListTest()||!gpuDmaTest()||!bankTest()||!mcuTest()||!gunTest()||!gpuTest()||!mdecTest()||!gteTest()||!exceptionTest()||!sharedTest()||word(b,0)!=0x12345678||crc({'1','2','3','4','5','6','7','8','9'})!=0xcbf43926)return 1;std::cout<<"PASS\n";return 0;}
 if(argc!=2&&!(argc==3&&std::string(argv[2])=="--probe-stress-exit")){std::cerr<<"Usage: System12Recomp <extracted ROM directory>\n";return 2;}
 std::filesystem::path p=argv[1];auto a=load(p/"ob2vera.2e"),b=load(p/"ob2vera.2j");
 if(a.size()!=2097152||b.size()!=2097152||crc(a)!=0x77162ae0||crc(b)!=0x628f0830)throw std::runtime_error("Unexpected program ROM revision");
