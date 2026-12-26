@@ -1,3 +1,12 @@
+#ifdef _WIN32
+#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#ifdef _MSC_VER
+#pragma comment(lib,"user32.lib")
+#pragma comment(lib,"gdi32.lib")
+#endif
+#endif
 #include <iostream>
 #include <chrono>
 #include <algorithm>
@@ -28,6 +37,31 @@ static uint32_t dmaWord(const Bytes& b,unsigned o){uint32_t v=0;for(unsigned i=0
 static void dmaPut(Bytes& b,unsigned o,uint32_t v){for(unsigned i=0;i<4;i++)b[o+i]=uint8_t(v>>(8*i));}
 static uint32_t dicrRecalc(uint32_t d){d&=0x7fffffffu;if((d&0x8000u)||((d&0x800000u)&&((d>>16)&(d>>24)&127)))d|=0x80000000u;return d;}
 static uint32_t dicrWrite(uint32_t old,uint32_t value,uint32_t mask){uint32_t control=0x00ff803fu&mask;return dicrRecalc(((old&0x7f000000u)&~(value&mask))|((old&0x00ff803fu&~control)|(value&control)));}
+#ifdef _WIN32
+class LiveWindow {
+ HWND hwnd=nullptr; std::vector<uint32_t> pixels; unsigned w=0,h=0; bool closed=false;
+ static LRESULT CALLBACK proc(HWND win,UINT msg,WPARAM wp,LPARAM lp){
+  if(msg==WM_NCCREATE){auto cs=reinterpret_cast<CREATESTRUCTW*>(lp);SetWindowLongPtrW(win,GWLP_USERDATA,reinterpret_cast<LONG_PTR>(cs->lpCreateParams));}
+  auto self=reinterpret_cast<LiveWindow*>(GetWindowLongPtrW(win,GWLP_USERDATA));
+  if(self){if(msg==WM_CLOSE||(msg==WM_KEYDOWN&&wp==VK_ESCAPE)){self->closed=true;DestroyWindow(win);return 0;}
+   if(msg==WM_DESTROY){self->hwnd=nullptr;self->closed=true;return 0;}
+   if(msg==WM_PAINT){PAINTSTRUCT ps;HDC dc=BeginPaint(win,&ps);RECT rc;GetClientRect(win,&rc);FillRect(dc,&rc,static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
+    if(self->w&&self->h){int cw=rc.right,ch=rc.bottom,dw=cw,dh=cw*3/4;if(dh>ch){dh=ch;dw=ch*4/3;}BITMAPINFO bi{};bi.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);bi.bmiHeader.biWidth=self->w;bi.bmiHeader.biHeight=-int(self->h);bi.bmiHeader.biPlanes=1;bi.bmiHeader.biBitCount=32;bi.bmiHeader.biCompression=BI_RGB;SetStretchBltMode(dc,COLORONCOLOR);StretchDIBits(dc,(cw-dw)/2,(ch-dh)/2,dw,dh,0,0,self->w,self->h,self->pixels.data(),&bi,DIB_RGB_COLORS,SRCCOPY);}
+    EndPaint(win,&ps);return 0;}}
+  return DefWindowProcW(win,msg,wp,lp);
+ }
+public:
+ explicit LiveWindow(bool enabled){if(!enabled)return;WNDCLASSW wc{};wc.lpfnWndProc=proc;wc.hInstance=GetModuleHandleW(nullptr);wc.lpszClassName=L"System12Live";wc.hCursor=LoadCursorW(nullptr,IDC_ARROW);RegisterClassW(&wc);RECT rc{0,0,800,600};AdjustWindowRect(&rc,WS_OVERLAPPEDWINDOW,FALSE);hwnd=CreateWindowExW(0,wc.lpszClassName,L"Ghoul Panic - System12Recomp V0.46",WS_OVERLAPPEDWINDOW|WS_VISIBLE,CW_USEDEFAULT,CW_USEDEFAULT,rc.right-rc.left,rc.bottom-rc.top,nullptr,nullptr,wc.hInstance,this);if(!hwnd)throw std::runtime_error("Cannot create Windows display");}
+ ~LiveWindow(){if(hwnd)DestroyWindow(hwnd);}
+ bool pump(){MSG msg;while(PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)){TranslateMessage(&msg);DispatchMessageW(&msg);}return !closed;}
+ void present(const GPU& g){if(!hwnd)return;unsigned div=(g.mode&0x40)?7:((g.mode&3)==0?10:(g.mode&3)==1?8:(g.mode&3)==2?5:4);unsigned hs=g.horizontal&4095,he=(g.horizontal>>12)&4095,vs=g.vertical&1023,ve=(g.vertical>>10)&1023;w=he>hs?std::min(640u,(he-hs)/div):256u;h=ve>vs?std::min(512u,(ve-vs)*((g.mode&0x24)==0x24?2:1)):240u;pixels.resize(w*h);unsigned bx=g.origin&1023,by=(g.origin>>10)&511;
+ for(unsigned y=0;y<h;y++){unsigned row=((by+y)&511)*1024;for(unsigned x=0;x<w;x++){uint32_t rgb=0;if(!(g.status&0x800000)){if(g.mode&16){auto byte=[&](unsigned b){b&=2047;return unsigned(g.vram[row+b/2]>>((b&1)*8))&255;};unsigned b=bx*2+x*3;rgb=(byte(b)<<16)|(byte(b+1)<<8)|byte(b+2);}else{uint16_t p=g.vram[row+((bx+x)&1023)];auto expand=[](unsigned a){return (a<<3)|(a>>2);};rgb=(expand(p&31)<<16)|(expand((p>>5)&31)<<8)|expand((p>>10)&31);}}pixels[y*w+x]=rgb;}}
+ InvalidateRect(hwnd,nullptr,FALSE);UpdateWindow(hwnd);}
+};
+#else
+class LiveWindow {public:explicit LiveWindow(bool enabled){if(enabled)throw std::runtime_error("Live window requires Windows");}bool pump(){return true;}void present(const GPU&){}};
+#endif
+
 static void dmaFinish(Bytes& dma,unsigned ch,uint32_t chcr);
 static bool dicrTest(){uint32_t d=dicrRecalc(0x84840000u);if(d!=0x84840000u)return false;if(dicrWrite(d,0x04840000u,0xffffffffu)!=0x00840000u)return false;if(dicrWrite(d,0,0xff000000u)!=d)return false;if(dicrWrite(d,0x04000000u,0xff000000u)!=0x00840000u)return false;return dicrWrite(0,0x8000,0xffff)==0x80008000u;}
 static bool mdecDma(MDEC& m,const Bytes& ram,Bytes& dma,uint32_t chcr){uint32_t a=dmaWord(dma,0)&0x00ffffffu,bcr=dmaWord(dma,4);uint64_t count=uint64_t(bcr&65535)*(bcr>>16);if(!(chcr&1)||(chcr&2)||((chcr>>9)&3)!=1||!count||count>m.remaining||(a&3)||uint64_t(a)+count*4>ram.size())return false;for(uint64_t i=0;i<count;i++)if(!m.input(dmaWord(ram,a+unsigned(i*4))))return false;dmaPut(dma,0,(a+uint32_t(count*4))&0xffffff);dmaPut(dma,4,bcr&65535);dmaFinish(dma,0,chcr);return true;}
@@ -215,13 +249,13 @@ struct GPU {
  std::cout<<"DISPLAY "<<path<<" "<<std::dec<<ww<<"x"<<hh<<" origin="<<bx<<","<<by<<" mode="<<std::hex<<mode<<" disabled="<<bool(status&0x800000)<<"\n";
  }
  void dump() const {
- std::ofstream f("vram-v45.bmp",std::ios::binary);if(!f)return;
+ std::ofstream f("vram-v46.bmp",std::ios::binary);if(!f)return;
  auto put=[&](uint32_t v,unsigned n){for(unsigned i=0;i<n;i++)f.put(char(v>>(8*i)));};
  f.write("BM",2);put(54+1024*512*3,4);put(0,4);put(54,4);put(40,4);put(1024,4);put(512,4);put(1,2);put(24,2);put(0,4);put(1024*512*3,4);for(int i=0;i<4;i++)put(0,4);
  for(int j=511;j>=0;j--)for(unsigned i=0;i<1024;i++){uint16_t p=vram[j*1024+i];for(int s=10;s>=0;s-=5){unsigned a=(p>>s)&31;f.put(char((a<<3)|(a>>2)));}}
  std::cout<<"VRAM export dirty="<<dirty<<" polygons="<<std::dec<<polygons<<" pixel_writes="<<pixels<<"\n";
  }
- bool exportOnExit=true;~GPU(){if(exportOnExit){dump();displayDump("display-v45.bmp");}}
+ bool exportOnExit=true;~GPU(){if(exportOnExit){dump();displayDump("display-v46.bmp");}}
 };
 
 static void dmaFinish(Bytes& dma,unsigned ch,uint32_t chcr){dmaPut(dma,ch*16+8,chcr&~0x11000000u);uint32_t d=dmaWord(dma,0x74);if(d&(1u<<(16+ch)))d|=1u<<(24+ch);dmaPut(dma,0x74,dicrRecalc(d));}
@@ -243,14 +277,15 @@ static bool gpuTest(){GPU g;g.exportOnExit=false;g.gp1(0);g.gp1(0x10000007);if(g
 // Diagnostic interpreter, not a native recompiler. Stop on unknown hardware.
 static uint32_t bankRead(const Bytes& data,uint32_t bank,uint32_t offset,unsigned n){uint64_t pos=uint64_t(bank)*0x200000+offset;if((n!=1&&n!=2&&n!=4)||(offset&(n-1))||uint64_t(offset)+n>0x200000||pos+n>data.size())throw std::runtime_error("Invalid banked ROM access");uint32_t v=0;for(unsigned i=0;i<n;i++)v|=uint32_t(data[pos+i])<<(8*i);return v;}
 static bool bankTest(){Bytes b(0x800000);b[0]=1;b[0x200000]=2;b[0x600000]=3;b[0x600001]=4;try{if(bankRead(b,0,0,1)!=1||bankRead(b,1,0,1)!=2||bankRead(b,3,0,2)!=0x403)return false;bankRead(b,4,0,1);return false;}catch(const std::runtime_error&){return true;}}
-void boot(const Bytes& rom,const Bytes& data,bool probe){
- std::cout<<"System12Recomp V0.45 diagnostic; ROM writes ignored; 4 MiB RAM; experimental unmapped probe reads; peripheral configuration shadows only\n";
+void boot(const Bytes& rom,const Bytes& data,bool probe,bool live){
+ LiveWindow window(live);
+ std::cout<<"System12Recomp V0.46 diagnostic; ROM writes ignored; 4 MiB RAM; experimental unmapped probe reads; peripheral configuration shadows only\n";
  GPU gpu;GunIO guns;McuProbe mcu;
  uint32_t regs[32]={},pc=0xbfc00000,next=pc+4;bool delaySlot=false;uint64_t exceptions=0;
  Bytes ram(4*1024*1024),scratch(1024),memctl(36),ramcfg(4),spu(512),dma(128),timers(48),exp2(20),shared(0x10000),eeprom(0x1000,0xff); uint32_t bankSelect=0,dmaOffset=0; uint32_t irqMask=0,irqStatus=0; MDEC mdec;GTE gte;uint64_t gteTransfers=0;uint32_t cop0[32]={};cop0[12]=0x00400000;
  uint32_t hi=0,lo=0,cacheControl=0; Bytes isolatedCache(4096);
  uint64_t step=0;uint32_t tracePC[16]={},traceOP[16]={};uint64_t traced=0;uint64_t nopWrites=0,loopVisits=0;
- struct Report{uint64_t& step;uint32_t& pc;uint32_t* pcs;uint32_t* ops;uint64_t& count;uint32_t* regs;Bytes& ram;Bytes& shared;const Bytes& rom;uint64_t& nopWrites;uint64_t& loopVisits;~Report(){std::cout<<"SYSTEM12 nop writes total="<<std::dec<<nopWrites<<" startup loop visits="<<loopVisits<<"\n";std::cout<<"STOP context step="<<std::dec<<step<<" nextPC="<<std::hex<<pc<<"\n";for(unsigned i=0;i<32;i++)std::cout<<"REG r"<<std::dec<<i<<"="<<std::hex<<regs[i]<<"\n";std::ofstream sh("shared-v45.bin",std::ios::binary);sh.write(reinterpret_cast<const char*>(shared.data()),shared.size());for(unsigned a=0x20700;a<0x20d00;a+=4){uint32_t w=0;for(unsigned j=0;j<4;j++)w|=uint32_t(rom[a+j])<<(8*j);std::cout<<"TESTROM "<<std::hex<<(0x1fc00000u+a)<<" OP "<<w<<"\n";}std::ofstream dump("ram-v45.bin",std::ios::binary);dump.write(reinterpret_cast<const char*>(ram.data()),ram.size());for(unsigned a=0x7000;a<0x70c0;a+=4){uint32_t w=0;for(unsigned j=0;j<4;j++)w|=uint32_t(ram[a+j])<<(8*j);std::cout<<"ROUTINE "<<std::hex<<a<<" OP "<<w<<"\n";}if(rom.size()>=0x4380){std::cout<<"REFERENCE bytes ";for(unsigned a=0x433c;a<0x4346;a++)std::cout<<std::hex<<unsigned(rom[a])<<" ";std::cout<<" ASCII ";for(unsigned a=0x433c;a<0x4346;a++)std::cout<<char(rom[a]>=32&&rom[a]<127?rom[a]:46);std::cout<<"\n";for(unsigned a=0x21c0;a<0x22c0;a+=4){uint32_t w=0;for(unsigned j=0;j<4;j++)w|=uint32_t(rom[a+j])<<(8*j);std::cout<<"CALLER "<<std::hex<<(0xbfc00000u+a)<<" OP "<<w<<"\n";}}uint64_t start=count>16?count-16:0;for(uint64_t i=start;i<count;i++)std::cout<<"TAIL "<<std::dec<<i<<" PC "<<std::hex<<pcs[i%16]<<" OP "<<ops[i%16]<<"\n";}} report{step,pc,tracePC,traceOP,traced,regs,ram,shared,rom,nopWrites,loopVisits};
+ struct Report{uint64_t& step;uint32_t& pc;uint32_t* pcs;uint32_t* ops;uint64_t& count;uint32_t* regs;Bytes& ram;Bytes& shared;const Bytes& rom;uint64_t& nopWrites;uint64_t& loopVisits;~Report(){std::cout<<"SYSTEM12 nop writes total="<<std::dec<<nopWrites<<" startup loop visits="<<loopVisits<<"\n";std::cout<<"STOP context step="<<std::dec<<step<<" nextPC="<<std::hex<<pc<<"\n";for(unsigned i=0;i<32;i++)std::cout<<"REG r"<<std::dec<<i<<"="<<std::hex<<regs[i]<<"\n";std::ofstream sh("shared-v46.bin",std::ios::binary);sh.write(reinterpret_cast<const char*>(shared.data()),shared.size());for(unsigned a=0x20700;a<0x20d00;a+=4){uint32_t w=0;for(unsigned j=0;j<4;j++)w|=uint32_t(rom[a+j])<<(8*j);std::cout<<"TESTROM "<<std::hex<<(0x1fc00000u+a)<<" OP "<<w<<"\n";}std::ofstream dump("ram-v46.bin",std::ios::binary);dump.write(reinterpret_cast<const char*>(ram.data()),ram.size());for(unsigned a=0x7000;a<0x70c0;a+=4){uint32_t w=0;for(unsigned j=0;j<4;j++)w|=uint32_t(ram[a+j])<<(8*j);std::cout<<"ROUTINE "<<std::hex<<a<<" OP "<<w<<"\n";}if(rom.size()>=0x4380){std::cout<<"REFERENCE bytes ";for(unsigned a=0x433c;a<0x4346;a++)std::cout<<std::hex<<unsigned(rom[a])<<" ";std::cout<<" ASCII ";for(unsigned a=0x433c;a<0x4346;a++)std::cout<<char(rom[a]>=32&&rom[a]<127?rom[a]:46);std::cout<<"\n";for(unsigned a=0x21c0;a<0x22c0;a+=4){uint32_t w=0;for(unsigned j=0;j<4;j++)w|=uint32_t(rom[a+j])<<(8*j);std::cout<<"CALLER "<<std::hex<<(0xbfc00000u+a)<<" OP "<<w<<"\n";}}uint64_t start=count>16?count-16:0;for(uint64_t i=start;i<count;i++)std::cout<<"TAIL "<<std::dec<<i<<" PC "<<std::hex<<pcs[i%16]<<" OP "<<ops[i%16]<<"\n";}} report{step,pc,tracePC,traceOP,traced,regs,ram,shared,rom,nopWrites,loopVisits};
  unsigned pending=0;uint32_t pendingValue=0;
  auto read=[&](uint32_t a,unsigned n)->uint32_t{if(a==0xfffe0130&&n==4)return cacheControl;
  a&=0x1fffffff;
@@ -279,8 +314,10 @@ void boot(const Bytes& rom,const Bytes& data,bool probe){
  const auto started=std::chrono::steady_clock::now();uint64_t sharedLoopVisits=0;
  VirtualClock clock;uint64_t delivered=0,irqWrites=0,configWrites=0,dicrWrites=0,waitVisits=0,frameWaitVisits=0;
  for(step=0;step<2000000000ULL;step++){
+ if(live&&(step%16384==0)&&!window.pump()){std::cout<<"Window closed\\n";return;}
  gpu.videoStep=step;uint64_t previousFrame=clock.frames;clock.tick(step,irqStatus);
- if(clock.frames!=previousFrame&&clock.frames%180==0)gpu.displayDump("display-v45-frame-"+std::to_string(clock.frames)+".bmp");
+ if(live&&clock.frames!=previousFrame)window.present(gpu);
+ if(clock.frames!=previousFrame&&clock.frames%180==0)gpu.displayDump("display-v46-frame-"+std::to_string(clock.frames)+".bmp");
  if(irqPending(cop0,irqStatus,irqMask)&&!delaySlot){
  if(pending){regs[pending]=pendingValue;pending=0;}regs[0]=0;
  uint32_t interrupted=pc;pc=enterException(cop0,pc,false,0);next=pc+4;delaySlot=false;++exceptions;
@@ -399,10 +436,11 @@ void boot(const Bytes& rom,const Bytes& data,bool probe){
 
 int main(int argc,char**argv){try{
 if(argc==2 && std::string(argv[1])=="--selftest"){auto b=merge({0x78,0x34},{0x56,0x12});if(!partialStoreTest()||!colorTest()||!gteMemoryTest()||!vectorTest()||!geometryTest()||!videoTest()||!dicrTest()||!textureTest()||!irqTest()||!otcListTest()||!gpuDmaTest()||!bankTest()||!mcuTest()||!gunTest()||!gpuTest()||!mdecTest()||!gteTest()||!exceptionTest()||!sharedTest()||word(b,0)!=0x12345678||crc({'1','2','3','4','5','6','7','8','9'})!=0xcbf43926)return 1;std::cout<<"PASS\n";return 0;}
-if(argc!=2&&!(argc==3&&std::string(argv[2])=="--probe-stress-exit")){std::cerr<<"Usage: System12Recomp <extracted ROM directory>\n";return 2;}
+bool probe=false,live=false;for(int i=2;i<argc;i++){std::string arg=argv[i];if(arg=="--probe-stress-exit")probe=true;else if(arg=="--window")live=true;else throw std::runtime_error("Unknown option "+arg);}
+if(argc<2){std::cerr<<"Usage: System12Recomp <extracted ROM directory>\n";return 2;}
 std::filesystem::path p=argv[1];auto a=load(p/"ob2vera.2e"),b=load(p/"ob2vera.2j");
 if(a.size()!=2097152||b.size()!=2097152||crc(a)!=0x77162ae0||crc(b)!=0x628f0830)throw std::runtime_error("Unexpected program ROM revision");
 auto image=merge(a,b);std::cout<<"ROM CRC OK; candidate byte-interleaved image: "<<image.size()<<" bytes\n";
 for(size_t i=0;i<128;i+=4){auto w=word(image,i);std::cout<<std::hex<<std::setw(8)<<std::setfill('0')<<i<<" "<<std::setw(8)<<w<<" opcode="<<(w>>26)<<"\n";}
-auto dl=load(p/"ob1rom0l.ic12"),du=load(p/"ob1rom0u.ic11");if(dl.size()!=0x400000||du.size()!=0x400000||crc(dl)!=0xf8b6a599u||crc(du)!=0x0625db92u)throw std::runtime_error("Unexpected data ROM revision");auto data=merge(dl,du);std::cout<<"DATA ROM CRC OK; four 2 MiB banks\n";boot(image,data,argc==3);return 0;
+auto dl=load(p/"ob1rom0l.ic12"),du=load(p/"ob1rom0u.ic11");if(dl.size()!=0x400000||du.size()!=0x400000||crc(dl)!=0xf8b6a599u||crc(du)!=0x0625db92u)throw std::runtime_error("Unexpected data ROM revision");auto data=merge(dl,du);std::cout<<"DATA ROM CRC OK; four 2 MiB banks\n";boot(image,data,probe,live);return 0;
 }catch(const std::exception&e){std::cerr<<e.what()<<"\n";return 1;}}
