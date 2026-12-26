@@ -2,6 +2,11 @@
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <d3d11.h>
+#include <d3dcompiler.h>
+#include <wrl/client.h>
+#pragma comment(lib,"d3d11.lib")
+#pragma comment(lib,"d3dcompiler.lib")
 #ifdef _MSC_VER
 #pragma comment(lib,"user32.lib")
 #pragma comment(lib,"gdi32.lib")
@@ -239,13 +244,13 @@ struct GPU {
  std::cout<<"DISPLAY "<<path<<" "<<std::dec<<ww<<"x"<<hh<<" origin="<<bx<<","<<by<<" mode="<<std::hex<<mode<<" disabled="<<bool(status&0x800000)<<"\n";
  }
  void dump() const {
- std::ofstream f("vram-v48.bmp",std::ios::binary);if(!f)return;
+ std::ofstream f("vram-v49.bmp",std::ios::binary);if(!f)return;
  auto put=[&](uint32_t v,unsigned n){for(unsigned i=0;i<n;i++)f.put(char(v>>(8*i)));};
  f.write("BM",2);put(54+1024*512*3,4);put(0,4);put(54,4);put(40,4);put(1024,4);put(512,4);put(1,2);put(24,2);put(0,4);put(1024*512*3,4);for(int i=0;i<4;i++)put(0,4);
  for(int j=511;j>=0;j--)for(unsigned i=0;i<1024;i++){uint16_t p=vram[j*1024+i];for(int s=10;s>=0;s-=5){unsigned a=(p>>s)&31;f.put(char((a<<3)|(a>>2)));}}
  std::cout<<"VRAM export dirty="<<dirty<<" polygons="<<std::dec<<polygons<<" pixel_writes="<<pixels<<"\n";
  }
- bool exportOnExit=true;~GPU(){if(exportOnExit){dump();displayDump("display-v48.bmp");}}
+ bool exportOnExit=true;~GPU(){if(exportOnExit){dump();displayDump("display-v49.bmp");}}
 };
 
 #ifdef _WIN32
@@ -263,7 +268,7 @@ class LiveWindow {
   return DefWindowProcW(win,msg,wp,lp);
  }
 public:
- explicit LiveWindow(bool enabled){if(!enabled)return;WNDCLASSW wc{};wc.lpfnWndProc=proc;wc.hInstance=GetModuleHandleW(nullptr);wc.lpszClassName=L"System12Live";wc.hCursor=LoadCursorW(nullptr,MAKEINTRESOURCEW(32512));RegisterClassW(&wc);RECT rc{0,0,800,600};AdjustWindowRect(&rc,WS_OVERLAPPEDWINDOW,FALSE);hwnd=CreateWindowExW(0,wc.lpszClassName,L"Ghoul Panic - System12Recomp V0.48",WS_OVERLAPPEDWINDOW|WS_VISIBLE,CW_USEDEFAULT,CW_USEDEFAULT,rc.right-rc.left,rc.bottom-rc.top,nullptr,nullptr,wc.hInstance,this);if(!hwnd)throw std::runtime_error("Cannot create Windows display");}
+ explicit LiveWindow(bool enabled){if(!enabled)return;WNDCLASSW wc{};wc.lpfnWndProc=proc;wc.hInstance=GetModuleHandleW(nullptr);wc.lpszClassName=L"System12Live";wc.hCursor=LoadCursorW(nullptr,MAKEINTRESOURCEW(32512));RegisterClassW(&wc);RECT rc{0,0,800,600};AdjustWindowRect(&rc,WS_OVERLAPPEDWINDOW,FALSE);hwnd=CreateWindowExW(0,wc.lpszClassName,L"Ghoul Panic - System12Recomp V0.49",WS_OVERLAPPEDWINDOW|WS_VISIBLE,CW_USEDEFAULT,CW_USEDEFAULT,rc.right-rc.left,rc.bottom-rc.top,nullptr,nullptr,wc.hInstance,this);if(!hwnd)throw std::runtime_error("Cannot create Windows display");}
  ~LiveWindow(){if(hwnd)DestroyWindow(hwnd);}
  bool pump(){MSG msg;while(PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)){TranslateMessage(&msg);DispatchMessageW(&msg);}return !closed;}
  void present(const GPU& g){if(!hwnd)return;auto now=std::chrono::steady_clock::now();double elapsed=std::chrono::duration<double>(now-lastTitle).count();if(elapsed>=1){auto frame=g.videoStep/564480;std::wstring title=L"Ghoul Panic - "+std::to_wstring(unsigned((frame-lastFrame)/elapsed))+L" virtual FPS | "+std::to_wstring((g.videoStep-lastStep)/elapsed/1e6).substr(0,5)+L" MIPS";SetWindowTextW(hwnd,title.c_str());lastTitle=now;lastStep=g.videoStep;lastFrame=frame;}if(now-lastPaint<std::chrono::milliseconds(16))return;lastPaint=now;unsigned div=(g.mode&0x40)?7:((g.mode&3)==0?10:(g.mode&3)==1?8:(g.mode&3)==2?5:4);unsigned hs=g.horizontal&4095,he=(g.horizontal>>12)&4095,vs=g.vertical&1023,ve=(g.vertical>>10)&1023;w=he>hs?std::min(640u,(he-hs)/div):256u;h=ve>vs?std::min(512u,(ve-vs)*((g.mode&0x24)==0x24?2:1)):240u;pixels.resize(w*h);unsigned bx=g.origin&1023,by=(g.origin>>10)&511;
@@ -298,13 +303,13 @@ static uint32_t bankRead(const Bytes& data,uint32_t bank,uint32_t offset,unsigne
 static bool bankTest(){Bytes b(0x800000);b[0]=1;b[0x200000]=2;b[0x600000]=3;b[0x600001]=4;try{if(bankRead(b,0,0,1)!=1||bankRead(b,1,0,1)!=2||bankRead(b,3,0,2)!=0x403)return false;bankRead(b,4,0,1);return false;}catch(const std::runtime_error&){return true;}}
 void boot(const Bytes& rom,const Bytes& data,bool probe,bool live,uint64_t budget,bool captures){
  LiveWindow window(live);
- std::cout<<"System12Recomp V0.48 diagnostic; ROM writes ignored; 4 MiB RAM; experimental unmapped probe reads; peripheral configuration shadows only\n";
+ std::cout<<"System12Recomp V0.49 diagnostic; ROM writes ignored; 4 MiB RAM; experimental unmapped probe reads; peripheral configuration shadows only\n";
  GPU gpu;GunIO guns;McuProbe mcu;
  uint32_t regs[32]={},pc=0xbfc00000,next=pc+4;bool delaySlot=false;uint64_t exceptions=0;
  Bytes ram(4*1024*1024),scratch(1024),memctl(36),ramcfg(4),spu(512),dma(128),timers(48),exp2(20),shared(0x10000),eeprom(0x1000,0xff); uint32_t bankSelect=0,dmaOffset=0; uint32_t irqMask=0,irqStatus=0; MDEC mdec;GTE gte;uint64_t gteTransfers=0;uint32_t cop0[32]={};cop0[12]=0x00400000;
  uint32_t hi=0,lo=0,cacheControl=0; Bytes isolatedCache(4096);
  uint64_t step=0;uint32_t tracePC[16]={},traceOP[16]={};uint64_t traced=0;uint64_t nopWrites=0,loopVisits=0;
- struct Report{uint64_t& step;uint32_t& pc;uint32_t* pcs;uint32_t* ops;uint64_t& count;uint32_t* regs;Bytes& ram;Bytes& shared;const Bytes& rom;uint64_t& nopWrites;uint64_t& loopVisits;~Report(){std::cout<<"SYSTEM12 nop writes total="<<std::dec<<nopWrites<<" startup loop visits="<<loopVisits<<"\n";std::cout<<"STOP context step="<<std::dec<<step<<" nextPC="<<std::hex<<pc<<"\n";for(unsigned i=0;i<32;i++)std::cout<<"REG r"<<std::dec<<i<<"="<<std::hex<<regs[i]<<"\n";std::ofstream sh("shared-v48.bin",std::ios::binary);sh.write(reinterpret_cast<const char*>(shared.data()),shared.size());for(unsigned a=0x20700;a<0x20d00;a+=4){uint32_t w=0;for(unsigned j=0;j<4;j++)w|=uint32_t(rom[a+j])<<(8*j);std::cout<<"TESTROM "<<std::hex<<(0x1fc00000u+a)<<" OP "<<w<<"\n";}std::ofstream dump("ram-v48.bin",std::ios::binary);dump.write(reinterpret_cast<const char*>(ram.data()),ram.size());for(unsigned a=0x7000;a<0x70c0;a+=4){uint32_t w=0;for(unsigned j=0;j<4;j++)w|=uint32_t(ram[a+j])<<(8*j);std::cout<<"ROUTINE "<<std::hex<<a<<" OP "<<w<<"\n";}if(rom.size()>=0x4380){std::cout<<"REFERENCE bytes ";for(unsigned a=0x433c;a<0x4346;a++)std::cout<<std::hex<<unsigned(rom[a])<<" ";std::cout<<" ASCII ";for(unsigned a=0x433c;a<0x4346;a++)std::cout<<char(rom[a]>=32&&rom[a]<127?rom[a]:46);std::cout<<"\n";for(unsigned a=0x21c0;a<0x22c0;a+=4){uint32_t w=0;for(unsigned j=0;j<4;j++)w|=uint32_t(rom[a+j])<<(8*j);std::cout<<"CALLER "<<std::hex<<(0xbfc00000u+a)<<" OP "<<w<<"\n";}}uint64_t start=count>16?count-16:0;for(uint64_t i=start;i<count;i++)std::cout<<"TAIL "<<std::dec<<i<<" PC "<<std::hex<<pcs[i%16]<<" OP "<<ops[i%16]<<"\n";}} report{step,pc,tracePC,traceOP,traced,regs,ram,shared,rom,nopWrites,loopVisits};
+ struct Report{uint64_t& step;uint32_t& pc;uint32_t* pcs;uint32_t* ops;uint64_t& count;uint32_t* regs;Bytes& ram;Bytes& shared;const Bytes& rom;uint64_t& nopWrites;uint64_t& loopVisits;~Report(){std::cout<<"SYSTEM12 nop writes total="<<std::dec<<nopWrites<<" startup loop visits="<<loopVisits<<"\n";std::cout<<"STOP context step="<<std::dec<<step<<" nextPC="<<std::hex<<pc<<"\n";for(unsigned i=0;i<32;i++)std::cout<<"REG r"<<std::dec<<i<<"="<<std::hex<<regs[i]<<"\n";std::ofstream sh("shared-v49.bin",std::ios::binary);sh.write(reinterpret_cast<const char*>(shared.data()),shared.size());for(unsigned a=0x20700;a<0x20d00;a+=4){uint32_t w=0;for(unsigned j=0;j<4;j++)w|=uint32_t(rom[a+j])<<(8*j);std::cout<<"TESTROM "<<std::hex<<(0x1fc00000u+a)<<" OP "<<w<<"\n";}std::ofstream dump("ram-v49.bin",std::ios::binary);dump.write(reinterpret_cast<const char*>(ram.data()),ram.size());for(unsigned a=0x7000;a<0x70c0;a+=4){uint32_t w=0;for(unsigned j=0;j<4;j++)w|=uint32_t(ram[a+j])<<(8*j);std::cout<<"ROUTINE "<<std::hex<<a<<" OP "<<w<<"\n";}if(rom.size()>=0x4380){std::cout<<"REFERENCE bytes ";for(unsigned a=0x433c;a<0x4346;a++)std::cout<<std::hex<<unsigned(rom[a])<<" ";std::cout<<" ASCII ";for(unsigned a=0x433c;a<0x4346;a++)std::cout<<char(rom[a]>=32&&rom[a]<127?rom[a]:46);std::cout<<"\n";for(unsigned a=0x21c0;a<0x22c0;a+=4){uint32_t w=0;for(unsigned j=0;j<4;j++)w|=uint32_t(rom[a+j])<<(8*j);std::cout<<"CALLER "<<std::hex<<(0xbfc00000u+a)<<" OP "<<w<<"\n";}}uint64_t start=count>16?count-16:0;for(uint64_t i=start;i<count;i++)std::cout<<"TAIL "<<std::dec<<i<<" PC "<<std::hex<<pcs[i%16]<<" OP "<<ops[i%16]<<"\n";}} report{step,pc,tracePC,traceOP,traced,regs,ram,shared,rom,nopWrites,loopVisits};
  unsigned pending=0;uint32_t pendingValue=0;
  auto read=[&](uint32_t a,unsigned n)->uint32_t{if(a==0xfffe0130&&n==4)return cacheControl;
  a&=0x1fffffff;
@@ -336,7 +341,7 @@ void boot(const Bytes& rom,const Bytes& data,bool probe,bool live,uint64_t budge
  if(live&&(step%16384==0)&&!window.pump()){std::cout<<"Window closed\\n";return;}
  gpu.videoStep=step;uint64_t previousFrame=clock.frames;clock.tick(step,irqStatus);
  if(live&&clock.frames!=previousFrame){auto t=std::chrono::steady_clock::now();window.present(gpu);displayNs+=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-t).count();}
- if(captures&&clock.frames!=previousFrame&&clock.frames%180==0)gpu.displayDump("display-v48-frame-"+std::to_string(clock.frames)+".bmp");
+ if(captures&&clock.frames!=previousFrame&&clock.frames%180==0)gpu.displayDump("display-v49-frame-"+std::to_string(clock.frames)+".bmp");
  if(irqPending(cop0,irqStatus,irqMask)&&!delaySlot){
  if(pending){regs[pending]=pendingValue;pending=0;}regs[0]=0;
  uint32_t interrupted=pc;pc=enterException(cop0,pc,false,0);next=pc+4;delaySlot=false;++exceptions;
@@ -453,7 +458,37 @@ void boot(const Bytes& rom,const Bytes& data,bool probe,bool live,uint64_t budge
  }std::cout<<"STOP budget PC "<<std::hex<<pc<<"\n";
 }
 
+#ifdef _WIN32
+static int d3dProbe(){
+ using Microsoft::WRL::ComPtr;
+ ComPtr<ID3D11Device> dev;ComPtr<ID3D11DeviceContext> ctx;D3D_FEATURE_LEVEL level;
+ D3D_FEATURE_LEVEL requested[]={D3D_FEATURE_LEVEL_11_0};
+ auto check=[](HRESULT hr,const char* stage){if(FAILED(hr))throw std::runtime_error(std::string(stage)+" HRESULT="+std::to_string(uint32_t(hr)));};
+ check(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,0,requested,1,D3D11_SDK_VERSION,&dev,&level,&ctx),"D3D11 hardware device");
+ ComPtr<IDXGIDevice> dx;check(dev.As(&dx),"DXGI device");ComPtr<IDXGIAdapter> adapter;check(dx->GetAdapter(&adapter),"DXGI adapter");DXGI_ADAPTER_DESC desc{};check(adapter->GetDesc(&desc),"adapter description");std::wcout<<L"D3D11 adapter: "<<desc.Description<<L"\n";
+ const char shader[]=R"(
+ RWStructuredBuffer<uint> dst:register(u0);
+ int edge(int2 a,int2 b,int2 p){return (b.x-a.x)*(p.y-a.y)-(b.y-a.y)*(p.x-a.x);}
+ [numthreads(8,8,1)] void main(uint3 id:SV_DispatchThreadID){
+ int2 p=int2(id.xy),a=int2(3,5),b=int2(60,12),c=int2(18,57);
+ int u=edge(b,c,p),v=edge(c,a,p),z=edge(a,b,p),area=edge(a,b,c);
+ if(u>=0&&v>=0&&z>=0){uint r=(u*240+v*40+z*80)/area;uint g=(u*40+v*240+z*80)/area;uint bl=(u*80+v*40+z*240)/area;dst[id.y*64+id.x]=(r>>3)|((g>>3)<<5)|((bl>>3)<<10);}else dst[id.y*64+id.x]=0;
+ })";
+ ComPtr<ID3DBlob> code,errors;HRESULT hr=D3DCompile(shader,sizeof(shader)-1,nullptr,nullptr,nullptr,"main","cs_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&code,&errors);if(FAILED(hr)&&errors)std::cerr<<static_cast<const char*>(errors->GetBufferPointer())<<"\n";check(hr,"compute compile");
+ ComPtr<ID3D11ComputeShader> cs;check(dev->CreateComputeShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,&cs),"compute shader");
+ D3D11_BUFFER_DESC bd{};bd.ByteWidth=64*64*4;bd.Usage=D3D11_USAGE_DEFAULT;bd.BindFlags=D3D11_BIND_UNORDERED_ACCESS;bd.MiscFlags=D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;bd.StructureByteStride=4;
+ ComPtr<ID3D11Buffer> buffer,staging;check(dev->CreateBuffer(&bd,nullptr,&buffer),"VRAM probe buffer");
+ D3D11_UNORDERED_ACCESS_VIEW_DESC ud{};ud.Format=DXGI_FORMAT_UNKNOWN;ud.ViewDimension=D3D11_UAV_DIMENSION_BUFFER;ud.Buffer.NumElements=4096;ComPtr<ID3D11UnorderedAccessView> uav;check(dev->CreateUnorderedAccessView(buffer.Get(),&ud,&uav),"VRAM UAV");
+ bd.Usage=D3D11_USAGE_STAGING;bd.BindFlags=0;bd.CPUAccessFlags=D3D11_CPU_ACCESS_READ;bd.MiscFlags=0;bd.StructureByteStride=0;check(dev->CreateBuffer(&bd,nullptr,&staging),"readback buffer");
+ ctx->CSSetShader(cs.Get(),nullptr,0);ID3D11UnorderedAccessView* views[]={uav.Get()};ctx->CSSetUnorderedAccessViews(0,1,views,nullptr);ctx->Dispatch(8,8,1);views[0]=nullptr;ctx->CSSetUnorderedAccessViews(0,1,views,nullptr);ctx->CopyResource(staging.Get(),buffer.Get());
+ D3D11_MAPPED_SUBRESOURCE map{};check(ctx->Map(staging.Get(),0,D3D11_MAP_READ,0,&map),"readback");
+ GPU ref;ref.exportOnExit=false;ref.triangleReference({3,5,240,40,80},{60,12,40,240,40},{18,57,80,80,240});unsigned mismatches=0;auto p=static_cast<const uint32_t*>(map.pData);for(unsigned y=0;y<64;y++)for(unsigned x=0;x<64;x++)if(p[y*64+x]!=ref.vram[y*1024+x])++mismatches;ctx->Unmap(staging.Get(),0);std::cout<<"D3D11 raster probe: 4096 pixels, mismatches="<<mismatches<<"\n";return mismatches?1:0;
+}
+#endif
 int main(int argc,char**argv){try{
+#ifdef _WIN32
+if(argc==2&&std::string(argv[1])=="--d3d11-probe")return d3dProbe();
+#endif
 if(argc==2 && std::string(argv[1])=="--selftest"){auto b=merge({0x78,0x34},{0x56,0x12});if(!partialStoreTest()||!colorTest()||!gteMemoryTest()||!vectorTest()||!geometryTest()||!videoTest()||!dicrTest()||!rasterTest()||!lineTest()||!textureTest()||!irqTest()||!otcListTest()||!gpuDmaTest()||!bankTest()||!mcuTest()||!gunTest()||!gpuTest()||!mdecTest()||!gteTest()||!exceptionTest()||!sharedTest()||word(b,0)!=0x12345678||crc({'1','2','3','4','5','6','7','8','9'})!=0xcbf43926)return 1;std::cout<<"PASS\n";return 0;}
 bool probe=false,live=false,captures=true;uint64_t budget=2000000000ULL;for(int i=2;i<argc;i++){std::string arg=argv[i];if(arg=="--probe-stress-exit")probe=true;else if(arg=="--window")live=true;else if(arg=="--no-captures")captures=false;else if(arg=="--budget"&&i+1<argc){std::string s=argv[++i];if(s.empty()||s.find_first_not_of("0123456789")!=std::string::npos)throw std::runtime_error("Invalid budget");budget=std::stoull(s);if(!budget)throw std::runtime_error("Invalid budget");}else throw std::runtime_error("Unknown option "+arg);}
 if(argc<2){std::cerr<<"Usage: System12Recomp <extracted ROM directory>\n";return 2;}
