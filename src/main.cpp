@@ -340,7 +340,7 @@ class LiveWindow {
   return DefWindowProcW(win,msg,wp,lp);
  }
 public:
- explicit LiveWindow(bool enabled){if(!enabled)return;WNDCLASSW wc{};wc.lpfnWndProc=proc;wc.hInstance=GetModuleHandleW(nullptr);wc.lpszClassName=L"System12Live";wc.hCursor=LoadCursorW(nullptr,MAKEINTRESOURCEW(32512));RegisterClassW(&wc);RECT rc{0,0,800,600};AdjustWindowRect(&rc,WS_OVERLAPPEDWINDOW,FALSE);hwnd=CreateWindowExW(0,wc.lpszClassName,L"Ghoul Panic - System12Recomp V0.58",WS_OVERLAPPEDWINDOW|WS_VISIBLE,CW_USEDEFAULT,CW_USEDEFAULT,rc.right-rc.left,rc.bottom-rc.top,nullptr,nullptr,wc.hInstance,this);if(!hwnd)throw std::runtime_error("Cannot create Windows display");}
+ explicit LiveWindow(bool enabled){if(!enabled)return;WNDCLASSW wc{};wc.lpfnWndProc=proc;wc.hInstance=GetModuleHandleW(nullptr);wc.lpszClassName=L"System12Live";wc.hCursor=LoadCursorW(nullptr,MAKEINTRESOURCEW(32512));RegisterClassW(&wc);RECT rc{0,0,800,600};AdjustWindowRect(&rc,WS_OVERLAPPEDWINDOW,FALSE);hwnd=CreateWindowExW(0,wc.lpszClassName,L"Ghoul Panic - System12Recomp V0.59",WS_OVERLAPPEDWINDOW|WS_VISIBLE,CW_USEDEFAULT,CW_USEDEFAULT,rc.right-rc.left,rc.bottom-rc.top,nullptr,nullptr,wc.hInstance,this);if(!hwnd)throw std::runtime_error("Cannot create Windows display");}
  ~LiveWindow(){releasePaint();std::cout<<"PAINT count="<<std::dec<<paintCount<<" mean_gap_ms="<<(paintCount>1?sumPaintGap/(paintCount-1):0)<<" max_gap_ms="<<maxPaintGap<<" gaps_over_20ms="<<latePaints<<"\n";std::cout<<"DISPLAY diagnostics disabled="<<std::dec<<disabledFrames<<" black="<<blackFrames<<" held="<<heldFrames<<" origin_changes="<<originChanges<<"\n";if(hwnd)DestroyWindow(hwnd);}
  bool pump(){MSG msg;while(PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)){TranslateMessage(&msg);DispatchMessageW(&msg);}return !closed;}
  void present(GPU& g,bool paced){if(!hwnd)return;auto now=std::chrono::steady_clock::now();double elapsed=std::chrono::duration<double>(now-lastTitle).count();if(elapsed>=1){auto frame=g.videoStep/564480;std::wstring title=L"Ghoul Panic - "+std::to_wstring(unsigned((frame-lastFrame)/elapsed))+L" virtual FPS | "+std::to_wstring((g.videoStep-lastStep)/elapsed/1e6).substr(0,5)+L" MIPS";SetWindowTextW(hwnd,title.c_str());lastTitle=now;lastStep=g.videoStep;lastFrame=frame;}if(!paced&&now-lastPaint<std::chrono::milliseconds(16))return;lastPaint=now;g.sync();unsigned div=(g.mode&0x40)?7:((g.mode&3)==0?10:(g.mode&3)==1?8:(g.mode&3)==2?5:4);unsigned hs=g.horizontal&4095,he=(g.horizontal>>12)&4095,vs=g.vertical&1023,ve=(g.vertical>>10)&1023;unsigned nw=he>hs?std::min(640u,(he-hs)/div):256u,nh=ve>vs?std::min(512u,(ve-vs)*((g.mode&0x24)==0x24?2:1)):240u;back.resize(nw*nh);bool disabled=(g.status&0x800000)!=0;unsigned nonblack=0;if(g.origin!=lastOrigin){++originChanges;lastOrigin=g.origin;}unsigned bx=g.origin&1023,by=(g.origin>>10)&511;
@@ -378,7 +378,7 @@ static uint32_t bankRead(const Bytes& data,uint32_t bank,uint32_t offset,unsigne
 static bool bankTest(){Bytes b(0x800000);b[0]=1;b[0x200000]=2;b[0x600000]=3;b[0x600001]=4;try{if(bankRead(b,0,0,1)!=1||bankRead(b,1,0,1)!=2||bankRead(b,3,0,2)!=0x403)return false;bankRead(b,4,0,1);return false;}catch(const std::runtime_error&){return true;}}
 void boot(const Bytes& rom,const Bytes& data,bool probe,bool live,uint64_t budget,bool captures,bool turbo){
  LiveWindow window(live);
- std::cout<<"System12Recomp V0.58 diagnostic; ROM writes ignored; 4 MiB RAM; experimental unmapped probe reads; peripheral configuration shadows only\n";
+ std::cout<<"System12Recomp V0.59 diagnostic; ROM writes ignored; 4 MiB RAM; experimental unmapped probe reads; peripheral configuration shadows only\n";
  GPU gpu;if(hardwareRenderer)gpu.enableHardware();GunIO guns;McuProbe mcu;
  uint32_t regs[32]={},pc=0xbfc00000,next=pc+4;bool delaySlot=false;uint64_t exceptions=0;
  Bytes ram(4*1024*1024),scratch(1024),memctl(36),ramcfg(4),spu(512),dma(128),timers(48),exp2(20),shared(0x10000),eeprom(0x1000,0xff); uint32_t bankSelect=0,dmaOffset=0; uint32_t irqMask=0,irqStatus=0; MDEC mdec;GTE gte;uint64_t gteTransfers=0;uint32_t cop0[32]={};cop0[12]=0x00400000;
@@ -599,10 +599,25 @@ static int d3dProbe(){
  unsigned mismatches=0;auto p=static_cast<const uint32_t*>(map.pData);for(unsigned i=0;i<count;i++)if(p[i]!=ref.vram[i]){if(mismatches<8)std::cout<<"Mismatch "<<i<<" GPU="<<std::hex<<p[i]<<" CPU="<<ref.vram[i]<<std::dec<<"\n";++mismatches;}ctx->Unmap(staging.Get(),0);std::cout<<"D3D11 VRAM probe: 64 triangles, "<<count<<" pixels, mismatches="<<mismatches<<"\n";return mismatches?1:0;
 }
 #endif
+static int inspectH8Rom(const std::filesystem::path& path){
+ auto raw=load(path);if(raw.size()!=0x80000)throw std::runtime_error("H8 ROM must be exactly 512 KiB");
+ auto actual=crc(raw);if(actual!=0xf8c459f2u)throw std::runtime_error("H8 ROM CRC mismatch: "+std::to_string(actual));
+ // MAME loads this device ROM with ROM_LOAD16_WORD_SWAP: exchange bytes in each 16-bit word.
+ Bytes rom=raw;for(size_t i=0;i<rom.size();i+=2)std::swap(rom[i],rom[i+1]);
+ auto be32=[&](size_t o){return (uint32_t(rom[o])<<24)|(uint32_t(rom[o+1])<<16)|(uint32_t(rom[o+2])<<8)|rom[o+3];};
+ std::cout<<"H8 ROM CRC32 F8C459F2 OK; MAME 16-bit word swap applied\n";
+ std::cout<<"Reset vector [000000] = "<<std::hex<<std::setw(6)<<std::setfill('0')<<be32(0)<<"\n";
+ std::cout<<"Vector table (first 64 entries):\n";
+ for(unsigned i=0;i<64;i++){uint32_t v=be32(i*4);std::cout<<std::setw(4)<<i*4<<" : "<<std::setw(8)<<v<<((v<rom.size()&&(v&1)==0)?" *":"")<<"\n";}
+ std::cout<<"Reset entry bytes at 0x100 (word-swapped):\n";
+ for(unsigned i=0;i<0x40;i+=2)std::cout<<std::setw(4)<<0x100+i<<" : "<<std::setw(4)<<((uint16_t(rom[0x100+i])<<8)|rom[0x101+i])<<"\n";
+ std::cout<<"NOTE: this is ROM validation/vector inspection only; H8 execution and JVS input protocol are not yet emulated.\n";return 0;
+}
 int main(int argc,char**argv){try{
 #ifdef _WIN32
 if(argc==2&&std::string(argv[1])=="--d3d11-probe")return d3dProbe();
 #endif
+if(argc==3 && std::string(argv[1])=="--h8-inspect")return inspectH8Rom(argv[2]);
 if(argc==2 && std::string(argv[1])=="--selftest"){auto b=merge({0x78,0x34},{0x56,0x12});if(!partialStoreTest()||!colorTest()||!gteMemoryTest()||!vectorTest()||!geometryTest()||!videoTest()||!dicrTest()||!rasterTest()||!lineTest()||!textureTest()||!irqTest()||!otcListTest()||!gpuDmaTest()||!bankTest()||!mcuTest()||!gunTest()||!gpuTest()||!mdecTest()||!gteTest()||!exceptionTest()||!sharedTest()||word(b,0)!=0x12345678||crc({'1','2','3','4','5','6','7','8','9'})!=0xcbf43926)return 1;std::cout<<"PASS\n";return 0;}
 bool probe=false,live=false,captures=true,turbo=false;uint64_t budget=2000000000ULL;for(int i=2;i<argc;i++){std::string arg=argv[i];if(arg=="--probe-stress-exit")probe=true;else if(arg=="--window")live=true;else if(arg=="--turbo")turbo=true;else if(arg=="--raw-display")rawDisplay=true;else if(arg=="--input-trace")inputTrace=true;else if(arg=="--renderer"&&i+1<argc){std::string mode=argv[++i];if(mode=="d3d11")hardwareRenderer=true;else if(mode=="software")hardwareRenderer=false;else throw std::runtime_error("Unknown renderer");}else if(arg=="--no-captures")captures=false;else if(arg=="--budget"&&i+1<argc){std::string s=argv[++i];if(s.empty()||s.find_first_not_of("0123456789")!=std::string::npos)throw std::runtime_error("Invalid budget");budget=std::stoull(s);if(!budget)throw std::runtime_error("Invalid budget");}else throw std::runtime_error("Unknown option "+arg);}
 if(argc<2){std::cerr<<"Usage: System12Recomp <extracted ROM directory>\n";return 2;}
